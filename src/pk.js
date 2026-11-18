@@ -50,7 +50,7 @@ export const ORGANS = {
   liver:      [0.06, 0.060, 0.90, 0.50, 0.25, 0.20, 55, 0.58],
 };
 const ORGAN_KEYS = Object.keys(ORGANS);
-const CENTRAL = { inj: 0, svc: 0.012, ivc_infra: 0.03, ivc_supra: 0.02, rh: 0.03, lung: 0.10, lh: 0.03, portal: 0.01 };
+const CENTRAL = { inj: 0, svc: 0.012, ivc_infra: 0.03, ivc_supra: 0.02, ra: 0.015, rv: 0.015, lung: 0.10, la: 0.015, lv: 0.015, portal: 0.01 };
 const REST_TO_SVC = 0.35, ARM_VEIN_FLOW = 1.5, ARM_VEIN_VOLUME = 18.0;
 export const HU_PER_MGI = { 70: 46, 80: 40, 100: 31, 120: 25, 140: 22 };
 export const MRI_AGENTS = {
@@ -115,9 +115,9 @@ export class PKModel {
     let vsum = 0; for (const k in CENTRAL) vsum += CENTRAL[k]; for (const k of ORGAN_KEYS) vsum += ORGANS[k][1];
     const vf = 1 / vsum;
     add('svc', CENTRAL.svc * vf * bv); add('ivc_infra', CENTRAL.ivc_infra * vf * bv); add('ivc_supra', CENTRAL.ivc_supra * vf * bv);
-    add('rh', CENTRAL.rh * vf * bv);
+    add('ra', CENTRAL.ra * vf * bv); add('rv', CENTRAL.rv * vf * bv);
     for (let k = 0; k < 3; k++) add('lung' + k, CENTRAL.lung * vf * bv / 3);
-    add('lh', CENTRAL.lh * vf * bv); add('portal', CENTRAL.portal * vf * bv);
+    add('la', CENTRAL.la * vf * bv); add('lv', CENTRAL.lv * vf * bv); add('portal', CENTRAL.portal * vf * bv);
     for (const o of ORGAN_KEYS) { const v = ORGANS[o][1] * vf * bv; add(o + '_c', 0.4 * v); add(o + '_v', 0.6 * v); }
     for (const o of ORGAN_KEYS) if (ORGANS[o][3] > 0) add(o + '_e', ORGANS[o][3] * 1000 * ws);
     if (this.hep) add('hepatocyte', 1000 * ws);
@@ -129,12 +129,13 @@ export class PKModel {
     const qIvcSupra = qIvcInfra + Q.kidney + qLiver;
     this.flows = Object.assign({}, Q, { co, svc: qSvc, ivc_infra: qIvcInfra, ivc_supra: qIvcSupra, portal: Q.splanchnic, liver_total: qLiver });
     const flow = (s, d, q) => { const i = idx[s], j = idx[d]; A[j * n + i] += q / V[j]; A[i * n + i] -= q / V[i]; };
-    flow('svc', 'rh', qSvc); flow('ivc_infra', 'ivc_supra', qIvcInfra); flow('ivc_supra', 'rh', qIvcSupra);
-    flow('rh', 'lung0', co); flow('lung0', 'lung1', co); flow('lung1', 'lung2', co); flow('lung2', 'lh', co);
-    for (const o of ORGAN_KEYS) flow('lh', o + '_c', Q[o]);
+    flow('svc', 'ra', qSvc); flow('ivc_infra', 'ivc_supra', qIvcInfra); flow('ivc_supra', 'ra', qIvcSupra);
+    flow('ra', 'rv', co); flow('rv', 'lung0', co); flow('lung0', 'lung1', co); flow('lung1', 'lung2', co); flow('lung2', 'la', co);
+    flow('la', 'lv', co);
+    for (const o of ORGAN_KEYS) flow('lv', o + '_c', Q[o]);
     flow('splanchnic_v', 'portal', Q.splanchnic); flow('portal', 'liver_c', Q.splanchnic);
     for (const o of ORGAN_KEYS) flow(o + '_c', o + '_v', o === 'liver' ? qLiver : Q[o]);
-    flow('brain_v', 'svc', Q.brain); flow('upper_ext_v', 'svc', Q.upper_ext); flow('myocardium_v', 'rh', Q.myocardium);
+    flow('brain_v', 'svc', Q.brain); flow('upper_ext_v', 'svc', Q.upper_ext); flow('myocardium_v', 'ra', Q.myocardium);
     flow('kidney_v', 'ivc_supra', Q.kidney); flow('liver_v', 'ivc_supra', qLiver); flow('lower_ext_v', 'ivc_infra', Q.lower_ext);
     const irv = idx.rest_v;
     A[idx.svc * n + irv] += qRestSvc / V[idx.svc]; A[idx.ivc_infra * n + irv] += qRestIvc / V[idx.ivc_infra]; A[irv * n + irv] -= Q.rest / V[irv];
@@ -179,8 +180,10 @@ export class PKModel {
       x = y; X.push(x);
     }
     const col = nm => { const i = this.idx[nm], a = new Float64Array(nt); for (let k = 0; k < nt; k++) a[k] = X[k][i]; return a; };
-    const curves = { inj_path: injOut, svc: col('svc'), ivc_infra: col('ivc_infra'), ivc_supra: col('ivc_supra'), rh: col('rh'),
-                     lung_out: col('lung2'), arterial: col('lh'), portal: col('portal') };
+    const curves = { inj_path: injOut, svc: col('svc'), ivc_infra: col('ivc_infra'), ivc_supra: col('ivc_supra'),
+                     ra: col('ra'), rv: col('rv'), la: col('la'), lv: col('lv'),
+                     lung_out: col('lung2'), arterial: col('lv'), portal: col('portal') };
+    curves.rh = curves.rv; curves.lh = curves.lv;      // 肺動脈は右室から、大動脈は左室から
     for (const o of ORGAN_KEYS) { curves[o + '_v'] = col(o + '_v'); curves[o + '_c'] = col(o + '_c'); }
     const tissue = {};
     for (const o of ORGAN_KEYS) {

@@ -17,6 +17,8 @@
     <section id="stage">
       <canvas id="view"></canvas>
       <div id="fov-mask" hidden></div>
+      <div id="labels"></div>
+      <div id="hover-tip" hidden></div>
       <div class="hud tl">
         <div id="hud-time">t = 0.0 s</div>
         <div id="hud-phase"></div>
@@ -45,7 +47,9 @@
       </div>
     </section>
     <section id="chartbox">
-      <div class="chart-head"><span id="chart-title">時間-濃度曲線</span><span id="chart-legend"></span></div>
+      <div class="chart-head"><span id="chart-title">時間-濃度曲線</span>
+        <span class="seg small" id="chart-set"><button data-set="main" class="on">主要部位</button><button data-set="heart">心臓・大血管</button></span>
+        <span id="chart-legend"></span></div>
       <div class="chart-wrap"><canvas id="chart"></canvas><div id="chart-tip" hidden></div></div>
     </section>
   </main>
@@ -75,6 +79,7 @@
       <div class="when" data-disp-only="XRAY">
         <label class="chk"><input type="checkbox" data-bool="subtract">DSA（骨・軟部をサブトラクション）</label>
         <label class="chk"><input type="checkbox" data-bool="invert">白黒反転</label>
+        <label class="chk"><input type="checkbox" data-bool="roadmap">ロードマップ（造影前の動脈を薄く表示）</label>
         <div data-fields="dsaGain,mu"></div>
       </div>
       <div class="when" data-disp-only="COLOR">
@@ -83,13 +88,23 @@
         <div data-fields="wallOpacity,organOpacity"></div>
         <label class="row color-row"><span>造影剤の色</span><input type="color" id="contrastColor" value="#ffd940"></label>
       </div>
+      <div class="kinds">
+        <span class="sub">表示する血管</span>
+        <label class="chk"><input type="checkbox" data-kind="A"><i class="sw a"></i>動脈</label>
+        <label class="chk"><input type="checkbox" data-kind="V"><i class="sw v"></i>静脈</label>
+        <label class="chk"><input type="checkbox" data-kind="PO"><i class="sw po"></i>門脈</label>
+        <label class="chk"><input type="checkbox" data-kind="PA"><i class="sw pa"></i>肺動脈</label>
+        <label class="chk"><input type="checkbox" data-kind="PV"><i class="sw pv"></i>肺静脈</label>
+        <div class="presets"><button data-kinds="A,PA">動脈だけ</button><button data-kinds="V,PO,PV">静脈だけ</button><button data-kinds="A,V,PO,PA,PV">すべて</button></div>
+      </div>
       <div class="chips">
         <label class="chk"><input type="checkbox" data-bool="showBones">骨</label>
         <label class="chk"><input type="checkbox" data-bool="showOrgans">臓器</label>
         <label class="chk"><input type="checkbox" data-bool="showSkin">体表</label>
         <label class="chk"><input type="checkbox" data-bool="laminar">層流プロファイル</label>
+        <label class="chk"><input type="checkbox" data-bool="showLabels">心腔の名前</label>
       </div>
-      <div data-fields="boneOpacity,mottle"></div>
+      <div data-fields="boneOpacity,heartOpacity,mottle"></div>
     </details>
 
     <details open class="mod-only" data-mod-only="CT,MRI">
@@ -125,7 +140,13 @@
     <details open class="mod-only" data-mod-only="ANGIO">
       <summary>カテーテル・注入</summary>
       <label class="row"><span>先端の血管</span><select id="target"></select></label>
+      <label class="row"><span>名前で探す</span><input id="target-search" list="target-list" placeholder="例: 腎動脈、肝動脈" autocomplete="off"><datalist id="target-list"></datalist></label>
       <div data-fields="cathPos"></div>
+      <div class="presets nav">
+        <button id="tip-back" title="先端を 1 cm 手前へ">◀ 1 cm 戻す</button><button id="tip-fwd" title="先端を 1 cm 奥へ">1 cm 進める ▶</button><button id="tip-parent">↑ 親の血管へ</button>
+      </div>
+      <div id="branches"></div>
+      <p class="hint">3D 画面で動脈にマウスを乗せると名前が出ます。クリックでそこへ移動、黄色い先端はドラッグで血管に沿って動かせます。</p>
       <label class="row"><span>穿刺部位</span><select id="access">
         <option value="FEMORAL_R">右大腿動脈</option><option value="FEMORAL_L">左大腿動脈</option>
         <option value="RADIAL_R">右橈骨動脈</option><option value="RADIAL_L">左橈骨動脈</option></select></label>
@@ -150,7 +171,7 @@
       </div>
       <div data-fields="lao,cra"></div>
       <div class="presets">
-        <button id="v-tip">カテ先を中心に</button><button id="v-torso">胸腹部</button><button id="v-body">全身</button><button id="v-head">頭頸部</button>
+        <button id="v-tip">カテ先を中心に</button><button id="v-torso">胸腹部</button><button id="v-body">全身</button><button id="v-head">頭頸部</button><button id="v-heart">心臓</button>
       </div>
       <p class="hint">ドラッグ: 回転 ／ 右ドラッグ・2本指: 平行移動 ／ ホイール・ピンチ: 拡大</p>
     </details>

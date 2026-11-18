@@ -111,3 +111,23 @@ input[type=checkbox], input[type=radio] { accent-color: var(--ctl); }
   #panel header { position: static; }
   .hud.tr { max-width: 60%; font-size: 12px; }
 }
+
+/* ---- 追加: 血管の種類・ホバー・ラベル ---- */
+.kinds { margin: 6px 0 2px; }
+.kinds .sub { display: block; color: var(--text-muted); font-size: 12px; margin-bottom: 2px; }
+.sw { display: inline-block; width: 10px; height: 10px; border-radius: 50%; }
+.sw.a { background: #dc1a1a; } .sw.v { background: #66ccff; } .sw.po { background: #4da8f2; } .sw.pa { background: #66ccff; outline: 1px dashed #dc1a1a; } .sw.pv { background: #dc1a1a; outline: 1px dashed #66ccff; }
+#hover-tip { position: absolute; pointer-events: none; background: rgba(10,12,16,.9); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; font-size: 12px; white-space: nowrap; z-index: 3; }
+#hover-tip b { color: var(--text); }
+#hover-tip small { color: var(--text-muted); display: block; }
+#labels { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+.chlabel { position: absolute; left: 0; top: 0; font-size: 12px; font-weight: 600; color: #fff; background: rgba(0,0,0,.45); border-radius: 4px; padding: 1px 6px; text-shadow: 0 1px 2px #000; white-space: nowrap; }
+#branches { display: flex; flex-wrap: wrap; gap: 5px; margin: 2px 0 4px; }
+#branches .lbl { width: 100%; color: var(--text-muted); font-size: 12px; }
+#branches button { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; font: inherit; font-size: 12px; cursor: pointer; }
+#branches button:hover { border-color: var(--ctl); }
+#branches button small { color: var(--text-muted); margin-left: 4px; }
+.row input[list] { grid-column: 2 / 4; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 5px; padding: 4px 6px; font: inherit; min-width: 0; }
+.chart-head .seg.small { margin: 0; display: inline-flex; }
+.chart-head .seg.small button { padding: 2px 8px; white-space: nowrap; }
+#view.grab { cursor: grab; } #view.grabbing { cursor: grabbing; } #view.pointer { cursor: pointer; }

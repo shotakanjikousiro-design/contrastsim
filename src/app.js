@@ -2,7 +2,7 @@
 import * as THREE from 'three';
 import { Network } from './network.js';
 import { MRI_AGENTS } from './pk.js';
-import { Viewer, ISO } from './viewer.js';
+import { Viewer, ISO, CHAMBER_JP } from './viewer.js';
 import { TdcChart, SERIES_COLORS, fmt } from './chart.js';
 
 const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
@@ -13,7 +13,7 @@ const FIELDS = {
   winLevel: ['WL（中心）', -200, 600, 1, '', 'disp'], winWidth: ['WW（幅）', 1, 2000, 1, '', 'disp'],
   mu: ['ヨード減弱係数', 1, 40, 0.5, 'cm²/g', 'disp'], dsaGain: ['DSA の強調', 1, 8, 0.5, '倍', 'disp'],
   wallOpacity: ['血管壁の濃さ', 0, 1, 0.01, '', 'disp'], organOpacity: ['臓器の濃さ', 0, 1, 0.01, '', 'disp'],
-  boneOpacity: ['骨の濃さ', 0, 1, 0.01, '', 'disp'], mottle: ['前縁の乱れ', 0, 1.5, 0.05, '', 'disp'],
+  boneOpacity: ['骨の濃さ', 0, 1, 0.01, '', 'disp'], heartOpacity: ['心臓の濃さ', 0, 1, 0.01, '', 'disp'], mottle: ['前縁の乱れ', 0, 1.5, 0.05, '', 'disp'],
   rate: ['注入速度', 0.1, 10, 0.1, 'mL/s', 'sim'], volume: ['注入量', 1, 200, 0.5, 'mL', 'sim'],
   duration: ['注入時間', 0.5, 150, 0.1, 's', 'sim'],
   doseMgI: ['ヨード用量', 200, 800, 10, 'mgI/kg', 'none'], doseMmol: ['Gd 用量', 0.01, 0.3, 0.005, 'mmol/kg', 'none'],
@@ -40,7 +40,8 @@ const S = {
   inj: { CT: { rate: 3.5, volume: 100, duration: 100 / 3.5 }, MRI: { rate: 2, volume: 6.5, duration: 3.25 } },
   win: { CT: [150, 600], MRI: [5, 10] }, doseDurM: { CT: 30, MRI: 4 },
   mu: 15, dsaGain: 3, subtract: true, invert: false, showParticles: true, pulmByType: false, wallOpacity: 0.6, organOpacity: 0.22,
-  boneOpacity: 0.35, mottle: 0.6, laminar: true, showBones: true, showOrgans: true, showSkin: false, contrast: [1, 0.85, 0.25],
+  boneOpacity: 0.35, heartOpacity: 0.5, roadmap: true, showLabels: true, chartSet: 'main',
+  kindVis: { A: true, V: true, PA: true, PV: true, PO: true }, mottle: 0.6, laminar: true, showBones: true, showOrgans: true, showSkin: false, contrast: [1, 0.85, 0.25],
   tip: null, cathPos: 0.3, access: 'FEMORAL_R', fr: 4, aConc: 300, aRate: 5, aVolume: 25, aTmax: 20, autoPreset: true,
   weight: 65, height: 165, sex: 'M', ci: 3.0, egfr: 90, hct: 0.42, doseMgI: 600, doseMmol: 0.1, lao: 0, cra: 0,
   selected: null, selS: 0, clickMode: 'tip',
@@ -84,6 +85,7 @@ async function boot() {
     window.__cs = { viewer, net, S, get R() { return R; } };   // デバッグ用
     viewer.setCarm(0, 0, ISO, 1.55);
     await viewer.loadModels((a, b) => { loaded[1] = a; total[1] = b; prog(); });
+    viewer.attachLabels($('#labels'));
     applyDisplay();
     txt.textContent = '計算中…';
     requestAnimationFrame(loop);
@@ -143,18 +145,24 @@ function rowSeries(row, delay = 0) {
   return a;
 }
 let SERIES = [];
+const lastPiece = n => { const sg = net.segs.get(n); return sg ? sg.pieces[sg.pieces.length - 1].key : n; };
 function seriesDefs() {
   const jp = n => (net.segs.get(n) || {}).jp || n;
   let defs;
-  if (S.modality === 'ANGIO') {
+  if (S.chartSet === 'heart') {
+    defs = [['右心房', 'heart_ra'], ['右心室', 'heart_rv'], ['肺動脈幹', K.pa_trunk], ['左心房', 'heart_la'], ['左心室', 'heart_lv'], ['上行大動脈', 'Ascending aorta']];
+  } else if (S.modality === 'ANGIO') {
     const tip = net.segs.get(S.tip), d = S.cathPos * tip.L / Math.max(viewer.vel ? viewer.vel[tip.row] : 0.1, 1e-3);
     defs = [['カテ先: ' + jp(S.tip), S.tip, d], ['門脈', K.v_portal], ['肝実質', 'tissue:liver'], ['脾臓', 'tissue:spleen'],
-      ['右腎', 'tissue:kidney_R'], ['下大静脈', K.ivc_infra]];
+      ['右腎', 'tissue:kidney_R'], ['下大静脈（腎静脈より上）', lastPiece(K.ivc_infra)]];
   } else {
     defs = [['肺動脈幹', K.pa_trunk], ['腹部大動脈', K.aorta_abd], ['門脈', K.v_portal], ['肝実質', 'tissue:liver'],
       ['右腎', 'tissue:kidney_R'], ['脾臓', 'tissue:spleen']];
   }
-  if (S.selected && S.selected !== S.tip) defs.push(['選択: ' + jp(S.selected), S.selected, S.selS / Math.max(viewer.vel[net.segs.get(S.selected).row], 1e-3), true]);
+  if (S.selected && S.selected !== S.tip) {
+    const sg = net.segs.get(S.selected), p = sg.pieces.find(q => S.selS <= q.b + 1e-9) || sg.pieces[sg.pieces.length - 1];
+    defs.push(['選択: ' + jp(S.selected), p.key, (S.selS - p.a) / Math.max(viewer.vel[p.row], 1e-3), true]);
+  }
   return defs.filter(d => rowOf[d[1]] !== undefined);
 }
 function updateSeries() {
@@ -218,6 +226,7 @@ function phaseText(t) {
   return `注入終了から ${(t - t2).toFixed(1)} s`;
 }
 function updatePickHud() {
+  viewer.setSelected(S.selected ? net.segs.get(S.selected).row : -1);
   const el = $('#hud-pick'); let h = '';
   if (S.modality === 'ANGIO' && S.tip) {
     const sg = net.segs.get(S.tip);
@@ -245,6 +254,7 @@ function applyDisplay() {
     subtract: S.subtract, invert: S.invert, contrast: S.contrast, wallOpacity: S.wallOpacity, pulmByType: S.pulmByType,
     boneOpacity: S.boneOpacity, organOpacity: S.organOpacity, showBones: S.showBones, showOrgans: S.showOrgans,
     showSkin: S.showSkin || (S.display === 'XRAY' && !S.subtract), showParticles: S.showParticles,
+    heartOpacity: S.heartOpacity, roadmap: S.roadmap && S.modality === 'ANGIO', kindVis: S.kindVis, showLabels: S.showLabels,
   });
   viewer.setMode(S.display);
   $('#fov-mask').hidden = S.display !== 'XRAY';
@@ -272,7 +282,7 @@ function updateCatheter() {
   let L = 0; if (path) for (let i = 1; i < path.length; i++) L += Math.hypot(path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1], path[i][2] - path[i - 1][2]);
   viewer.cathLen = L;
 }
-function setTip(name, pos = null, fromClick = false) {
+function setTip(name, pos = null, fromClick = false, dragging = false) {
   const prevBase = S.tip ? base(S.tip) : null;
   S.tip = name; if (pos !== null) S.cathPos = Math.min(1, Math.max(0, pos));
   const sel = $('#target');
@@ -280,14 +290,40 @@ function setTip(name, pos = null, fromClick = false) {
     const sg = net.segs.get(name), o = new Option(sg.jp || name, name); sel.querySelector('optgroup:last-child').prepend(o);
   }
   sel.value = name;
-  if (S.autoPreset && base(name) !== prevBase) {
+  if (S.autoPreset && !dragging && base(name) !== prevBase) {
     const p = presetFor(name);
     if (p) { S.aRate = p[0]; S.aVolume = p[1]; refresh('aRate'); refresh('aVolume'); }
   }
   refresh('cathPos');
   updateCatheter();
+  updateBranches();
   if (fromClick) S.selected = null;
   compute();
+}
+// 先端の血管から先へ分かれる動脈（カテーテルで進める先）
+function updateBranches() {
+  const box = $('#branches'); if (!box) return;
+  const sg = net.segs.get(S.tip), here = S.cathPos * sg.L;
+  const kids = sg.children.map(c => net.segs.get(c)).filter(c => net.pickableArtery(c) && c.s_j >= here - 0.002).sort((a, b) => a.s_j - b.s_j);
+  box.innerHTML = kids.length ? '<span class="lbl">この先の分岐（クリックで進む）</span>' : '<span class="lbl">この先に分岐はありません</span>';
+  for (const c of kids) {
+    const b = document.createElement('button');
+    b.innerHTML = `${c.jp || c.name}<small>${((c.s_j - here) * 100).toFixed(1)} cm 先</small>`;
+    b.onclick = () => { setTip(c.name, Math.min(0.2, 0.01 / Math.max(c.L, 0.01) * 1.5)); viewer.focus(tipPoint()); };
+    box.append(b);
+  }
+  $('#tip-parent').disabled = !(sg.parent && net.segs.get(sg.parent).kind === 'A');
+}
+// 先端を血管に沿って動かす（端を越えたら親や主な続きへ）
+function stepTip(ds) {
+  const sg = net.segs.get(S.tip); let s = S.cathPos * sg.L + ds;
+  if (s < 0 && sg.parent && net.segs.get(sg.parent).kind === 'A') { const par = net.segs.get(sg.parent); return setTip(par.name, Math.max(0, (sg.s_j + s) / par.L)); }
+  if (s > sg.L) {
+    const kids = sg.children.map(c => net.segs.get(c)).filter(c => net.pickableArtery(c) && c.s_j >= sg.L - 0.003).sort((a, b) => b.r[0] - a.r[0]);
+    if (kids.length === 1) return setTip(kids[0].name, Math.min(1, (s - sg.L) / kids[0].L));
+    s = sg.L;
+  }
+  setTip(S.tip, Math.max(0, Math.min(1, s / sg.L)));
 }
 
 // ------------------------------------------------------------------ 視点
@@ -309,6 +345,7 @@ function setModality(m) {
   setSpeed(m === 'ANGIO' ? 1 : (m === 'MRI' && MRI_AGENTS[S.agent].hep) ? 16 : 4);
   $('#clickmode').hidden = m !== 'ANGIO';
   S.selected = null;
+  S.chartSet = 'main'; $$('#chart-set button').forEach(x => x.classList.toggle('on', x.dataset.set === 'main'));
   ['rate', 'volume', 'duration', 'winLevel', 'winWidth', 'doseDur'].forEach(refresh);
   buildWinPresets();
   setDisplay(S.display);
@@ -443,22 +480,106 @@ function buildUI() {
   window.addEventListener('keydown', e => {
     if (e.code === 'Space' && !/INPUT|SELECT|TEXTAREA|BUTTON/.test(document.activeElement.tagName)) { e.preventDefault(); setPlaying(!playing); }
   });
-  // クリック（ドラッグと区別）で血管を選ぶ／カテ先を移動
-  const cv = $('#view'); let down = null;
-  cv.addEventListener('pointerdown', e => { down = [e.clientX, e.clientY, performance.now(), e.button]; });
+  // 3D 画面: ホバーで名前を表示、クリックで選ぶ／カテ先を移動、先端をドラッグで移動
+  const cv = $('#view'), tip = $('#hover-tip'), stage = $('#stage');
+  const arteryOK = s => net.pickableArtery(s);
+  const tipMode = () => S.modality === 'ANGIO' && S.clickMode === 'tip';
+  let down = null, drag = false, hoverReq = null;
+  const nearTip = e => {
+    if (S.modality !== 'ANGIO' || !viewer.tipPoint) return false;
+    const p = viewer.screenOf(viewer.tipPoint); return !p.behind && Math.hypot(p.x - e.clientX, p.y - e.clientY) < 22;
+  };
+  const showTip = (e, html) => {
+    if (!html) { tip.hidden = true; return; }
+    tip.innerHTML = html; tip.hidden = false;
+    const r = stage.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top, w = tip.offsetWidth;
+    tip.style.left = (x + 16 + w > r.width ? x - 16 - w : x + 16) + 'px'; tip.style.top = Math.max(4, y - 34) + 'px';
+  };
+  const hover = e => {
+    if (drag || (e.buttons & 1)) return;
+    if (nearTip(e)) { cv.className = 'grab'; viewer.setHover(net.segs.get(S.tip).row); showTip(e, '<b>カテーテル先端</b><small>ドラッグで血管に沿って動かせます</small>'); return; }
+    const p = viewer.pick(e.clientX, e.clientY, tipMode() ? arteryOK : null);
+    viewer.setHover(p ? p.seg.row : -1);
+    cv.className = p ? 'pointer' : '';
+    if (!p) { showTip(e, null); return; }
+    const dmm = (p.r * 2e3).toFixed(1);
+    showTip(e, `<b>${p.seg.jp || p.name}</b><small>直径 約 ${dmm} mm ・ ${tipMode() ? 'クリックでカテ先をここへ' : 'クリックで曲線を表示'}</small>`);
+  };
+  // ドラッグ中は今の血管とその親・子・兄弟だけを候補にして、血管に沿って動くようにする
+  const neighborhood = () => {
+    const sg = net.segs.get(S.tip), set = new Set([sg.name, ...sg.children]);
+    if (sg.parent && net.segs.get(sg.parent).kind === 'A') { const par = net.segs.get(sg.parent); set.add(par.name); par.children.forEach(c => set.add(c)); }
+    return s => set.has(s.name) && arteryOK(s);
+  };
+  cv.addEventListener('pointermove', e => {
+    if (drag) {
+      const p = viewer.pick(e.clientX, e.clientY, neighborhood(), 60);
+      if (p && (p.name !== S.tip || Math.abs(p.s / p.seg.L - S.cathPos) > 0.005)) { setTip(p.name, p.s / p.seg.L, false, true); viewer.setHover(p.seg.row); }
+      if (p) showTip(e, `<b>${p.seg.jp || p.name}</b><small>離すとここで止まります</small>`);
+      return;
+    }
+    if (e.pointerType === 'touch') return;
+    if (hoverReq) return;
+    hoverReq = requestAnimationFrame(() => { hoverReq = null; hover(e); });
+  });
+  cv.addEventListener('pointerleave', () => { if (!drag) { viewer.setHover(-1); tip.hidden = true; } });
+  cv.addEventListener('pointerdown', e => {
+    down = [e.clientX, e.clientY, performance.now(), e.button];
+    if (e.button === 0 && nearTip(e)) {
+      drag = true; viewer.controls.enabled = false; cv.setPointerCapture(e.pointerId); cv.className = 'grabbing';
+    }
+  });
+  const endDrag = e => {
+    if (!drag) return false;
+    drag = false; viewer.controls.enabled = true; cv.className = ''; tip.hidden = true;
+    try { cv.releasePointerCapture(e.pointerId); } catch (_) {}
+    viewer.setHover(-1);
+    if (S.autoPreset) { const p = presetFor(S.tip); if (p) { S.aRate = p[0]; S.aVolume = p[1]; refresh('aRate'); refresh('aVolume'); compute(); } }
+    return true;
+  };
+  cv.addEventListener('pointercancel', endDrag);
   cv.addEventListener('pointerup', e => {
+    if (endDrag(e)) { down = null; return; }
     if (!down || down[3] !== 0) return;
     const moved = Math.hypot(e.clientX - down[0], e.clientY - down[1]), dt = performance.now() - down[2]; down = null;
     if (moved > 6 || dt > 600) return;
-    if (S.modality === 'ANGIO' && S.clickMode === 'tip') {
-      const p = viewer.pick(e.clientX, e.clientY, s => s.kind === 'A' && s.r.reduce((a, b) => a + b, 0) / s.r.length >= 0.0006);
+    const touch = e.pointerType === 'touch' ? 26 : 16;
+    if (tipMode()) {
+      const p = viewer.pick(e.clientX, e.clientY, arteryOK, touch);
       if (p) setTip(p.name, p.s / p.seg.L, true);
     } else {
-      const p = viewer.pick(e.clientX, e.clientY);
+      const p = viewer.pick(e.clientX, e.clientY, null, touch);
       if (p) { S.selected = p.name; S.selS = p.s; } else S.selected = null;
       updateSeries();
     }
   });
+  // 血管の種類の表示切替
+  const kindBoxes = $$('[data-kind]');
+  const syncKinds = () => { kindBoxes.forEach(cb => { cb.checked = !!S.kindVis[cb.dataset.kind]; }); applyDisplay(); };
+  kindBoxes.forEach(cb => cb.addEventListener('change', () => { S.kindVis[cb.dataset.kind] = cb.checked; applyDisplay(); }));
+  $$('[data-kinds]').forEach(b => b.addEventListener('click', () => {
+    const on = b.dataset.kinds.split(','); for (const k of Object.keys(S.kindVis)) S.kindVis[k] = on.includes(k); syncKinds();
+  }));
+  syncKinds();
+  // カテーテル: 名前で検索・前後移動・親へ
+  const dl = $('#target-list'), byLabel = new Map();
+  for (const n of net.catheterMenu(0.0006)) { const sg = net.segs.get(n), lb = `${sg.jp || n}`; if (!byLabel.has(lb)) { byLabel.set(lb, n); dl.append(new Option(lb)); } }
+  $('#target-search').addEventListener('change', e => {
+    const n = byLabel.get(e.target.value.trim()) || [...byLabel.entries()].find(([k]) => k.includes(e.target.value.trim()))?.[1];
+    if (n) { setTip(n, 0.3); viewer.focus(tipPoint()); e.target.value = ''; }
+  });
+  $('#tip-back').onclick = () => stepTip(-0.01);
+  $('#tip-fwd').onclick = () => stepTip(0.01);
+  $('#tip-parent').onclick = () => { const sg = net.segs.get(S.tip); if (sg.parent) setTip(sg.parent, sg.s_j / net.segs.get(sg.parent).L); };
+  $('#v-heart').onclick = () => {      // 心臓を見る: 肋骨を消して心臓・大血管の曲線に切り替える
+    viewer.setCarm(30, 10, viewer.heartCenter || ISO, 0.42);
+    S.showBones = false; $('[data-bool=showBones]').checked = false; applyDisplay();
+    if (S.modality !== 'ANGIO') $('[data-set=heart]').click();
+  };
+  $$('#chart-set button').forEach(b => b.addEventListener('click', () => {
+    S.chartSet = b.dataset.set; $$('#chart-set button').forEach(x => x.classList.toggle('on', x === b)); updateSeries(); updateInfo();
+  }));
+  updateBranches();
   buildWinPresets();
   setModalityUIOnly();
   const p0 = presetFor(S.tip); if (p0 && S.autoPreset) { S.aRate = p0[0]; S.aVolume = p0[1]; refresh('aRate'); refresh('aVolume'); }

@@ -1,5 +1,5 @@
 // chart.js ― 時間-濃度曲線（TDC）。Canvas 2D、ホバーで十字線とツールチップ、クリックでその時刻へ移動
-export const SERIES_COLORS = ['#3987e5', '#d95926', '#199e70', '#c98500', '#d55181', '#0ca30c', '#9085e9'];
+export const SERIES_COLORS = ['#3987e5', '#d95926', '#199e70', '#c98500', '#d55181', '#0ca30c', '#9085e9', '#e66767'];
 
 export class TdcChart {
   constructor(canvas, legendEl, tipEl) {

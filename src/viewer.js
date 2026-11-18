@@ -1,10 +1,10 @@
 // viewer.js ― three.js による 3D 表示（血管チューブ・臓器・骨・カテーテル・流れの粒子）
-// 造影の濃さは GPU 側で LUT（行 = 血管/臓器, 列 = 時刻）を引いて決める。Blender 版 CS_Shade ノードの移植
+// 造影の濃さは GPU 側で LUT（行 = 血管の区間/臓器, 列 = 時刻）を引いて決める
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { KIND_CODE } from './network.js';
+import { radiusAt } from './network.js';
 
 export const ISO = new THREE.Vector3(0, 1.12, 0.11);      // C アーム回転中心（体幹中央）
 const VEL_W = 64;
@@ -19,6 +19,7 @@ uniform int uMode;                       // 0 カラー / 1 白黒(CT・MRI) / 2
 uniform float uWinLow, uWinWidth, uRef, uXf, uMu, uLaminar, uMottle, uShade, uSub;
 uniform vec3 uContrast;
 uniform vec3 uKind[7];
+uniform float uKindVis[7];
 vec4 lutAt(int row, float tau) {
   float px = clamp(tau * uInvDt, 0.0, float(uNt - 1));
   int i0 = int(px);
@@ -37,40 +38,41 @@ float vnoise(vec3 p) {
 `;
 // 造影値 enh → 色。カラー: 血管色→造影剤色＋発光 / 白黒: WW/WL / X線: Beer–Lambert（円柱の弦長 = 2r·|N·V| を表裏 2 面で）
 const SHADE = /* glsl */`
-void shadeOut(float enh, float base, float facing, vec3 N, vec3 baseCol, float rad, float gain, float op, float monoOp) {
+vec4 shadeCol(float enh, float base, float facing, vec3 N, vec3 baseCol, float rad, float gain, float op, float monoOp) {
   if (uMode == 0) {
     float kn = clamp(enh * gain / uRef, 0.0, 1.0);
-    float kc = pow(kn, 1.5);
+    float kc = smoothstep(0.05, 0.6, kn);              // 染まり始めたら素早く造影剤の色へ（中間色が長く残らない）
     vec3 c = mix(baseCol, uContrast, kc);
     float diff = 0.28 + 0.55 * facing + 0.17 * max(N.y, 0.0);
     vec3 col = c * diff + vec3(pow(facing, 24.0) * 0.22) + uContrast * kc * 0.85;
-    gl_FragColor = vec4(col, mix(op, 1.0, kn));
+    return vec4(col, mix(op, 1.0, kc));
   } else if (uMode == 1) {
     float g = clamp((base + enh - uWinLow) / uWinWidth, 0.0, 1.0);
-    gl_FragColor = vec4(vec3(g * (1.0 - (1.0 - facing) * uShade) * monoOp), 1.0);
-  } else {
-    gl_FragColor = vec4(vec3(exp(-enh * uXf * uMu * rad * facing)), 1.0);
+    return vec4(vec3(g * (1.0 - (1.0 - facing) * uShade) * monoOp), 1.0);
   }
+  return vec4(vec3(exp(-enh * uXf * uMu * rad * facing)), 1.0);
 }
 `;
 
 const VESSEL_VS = /* glsl */`
 ${COMMON}
-in float aRow; in float aArc; in float aRad; in float aKind;
+in float aRow; in float aArc; in float aRad; in float aKind; in float aSeg;
 out vec3 vN; out vec3 vV; out vec3 vW; out float vArc; out float vRad;
-flat out int vRow; flat out int vKind; flat out float vVel;
+flat out int vRow; flat out int vKind; flat out float vVel; flat out int vSeg;
 void main() {
   vec4 mv = modelViewMatrix * vec4(position, 1.0);
   vN = normalMatrix * normal; vV = -mv.xyz; vW = position;
-  vArc = aArc; vRad = aRad; vRow = int(aRow + 0.5); vKind = int(aKind + 0.5); vVel = velOf(vRow);
+  vArc = aArc; vRad = aRad; vRow = int(aRow + 0.5); vKind = int(aKind + 0.5); vVel = velOf(vRow); vSeg = int(aSeg + 0.5);
   gl_Position = projectionMatrix * mv;
 }`;
 const VESSEL_FS = /* glsl */`
 ${COMMON}${NOISE}${SHADE}
-uniform float uWallOp;
+uniform float uWallOp, uRoadmap;
+uniform int uHoverSeg, uSelSeg;
 in vec3 vN; in vec3 vV; in vec3 vW; in float vArc; in float vRad;
-flat in int vRow; flat in int vKind; flat in float vVel;
+flat in int vRow; flat in int vKind; flat in float vVel; flat in int vSeg;
 void main() {
+  if (uKindVis[vKind] < 0.5) discard;
   vec3 N = normalize(vN); if (!gl_FrontFacing) N = -N;
   float facing = abs(dot(N, normalize(vV)));
   // 層流: 管の中心（視線に正対する所）ほど早く到達 → 弾丸状の先端
@@ -79,7 +81,20 @@ void main() {
   vec4 L = lutAt(vRow, tau);
   float vis = (te + 1e-4 > L.b) ? 1.0 : 0.0;          // カテーテル先端より上流は先端からの造影剤が届かない
   float wob = uMottle * L.g * (2.0 * vnoise(vW * 70.0 + vec3(tau * 1.3)) - 1.0);  // ボーラス前縁の乱れ
-  shadeOut(L.r * vis * (1.0 + wob), L.a, facing, N, uKind[vKind], vRad, 1.0, uWallOp, 1.0);
+  vec4 c = shadeCol(L.r * vis * (1.0 + wob), L.a, facing, N, uKind[vKind], vRad, 1.0, uWallOp, 1.0);
+  bool hov = vSeg == uHoverSeg, sel = vSeg == uSelSeg;
+  float rim = pow(1.0 - facing, 2.0);
+  if (uMode == 2) {
+    if (uRoadmap > 0.5 && vKind == 0) c.rgb *= 1.0 - 0.10 * facing;           // ロードマップ: 動脈の位置を薄く
+    if (hov) c.rgb *= vec3(1.0, 0.55, 0.12);
+    else if (sel) c.rgb *= vec3(0.35, 0.75, 1.0);
+  } else if (uMode == 1) {
+    if (hov || sel) c.rgb = max(c.rgb, vec3(0.55 + 0.45 * rim));
+  } else {
+    if (hov) { c.rgb = mix(c.rgb, vec3(1.0), 0.45) + rim * 0.6; c.a = 1.0; }
+    else if (sel) { c.rgb += vec3(0.15, 0.35, 0.6) * (0.4 + rim); c.a = 1.0; }
+  }
+  gl_FragColor = c;
 }`;
 
 const TISSUE_VS = /* glsl */`
@@ -91,15 +106,17 @@ void main() {
 }`;
 const TISSUE_FS = /* glsl */`
 ${COMMON}${SHADE}
-uniform int uRow; uniform vec3 uColor; uniform float uThick, uGain, uOp, uMonoOp;
+uniform int uRow; uniform vec3 uColor; uniform float uThick, uGain, uOp, uMonoOp, uRim, uXScale;
 in vec3 vN; in vec3 vV;
 void main() {
   vec3 N = normalize(vN); if (!gl_FrontFacing) N = -N;
   float facing = abs(dot(N, normalize(vV)));
   vec4 L = lutAt(uRow, uTime);
-  // X 線では「臓器の濃さ」で実質の濃染の強さも調整（既定 0.22 → 0.3 倍。臓器メッシュは壁が重なる所があるため控えめに）
-  float xs = uMode == 2 ? uOp / 0.22 * 0.3 : 1.0;
-  shadeOut(L.r * xs, L.a, facing, N, uColor, uThick, uGain, uOp, uMonoOp);
+  // X 線では「臓器の濃さ」で実質の濃染の強さも調整（臓器メッシュは壁が重なる所があるため控えめに）
+  float xs = uMode == 2 ? uXScale : 1.0;
+  vec4 c = shadeCol(L.r * xs, L.a, facing, N, uColor, uThick, uGain, uOp, uMonoOp);
+  if (uMode == 0) { float rim = pow(1.0 - facing, 2.5); c.rgb += uRim * rim * 0.5; c.a = min(1.0, c.a + uRim * rim * 0.5); }
+  gl_FragColor = c;
 }`;
 
 const SOLID_FS = /* glsl */`
@@ -127,12 +144,13 @@ in float aRow; in float aTau; in float aKind;
 uniform float uPSize, uPxScale;
 out vec3 vCol; out float vA;
 void main() {
+  int kind = int(aKind + 0.5);
   vec4 mv = modelViewMatrix * vec4(position, 1.0);
   int row = int(aRow + 0.5);
   vec4 L = lutAt(row, uTime - aTau);
   float kn = clamp(L.r / uRef, 0.0, 1.0) * ((aTau + 1e-4 > L.b) ? 1.0 : 0.0);
-  gl_PointSize = clamp(uPSize * (0.5 + 0.9 * kn) * uPxScale / max(-mv.z, 1e-3), 1.5, 40.0);
-  vCol = mix(uKind[int(aKind + 0.5)] * 0.8 + 0.2, uContrast, pow(kn, 0.7));
+  gl_PointSize = uKindVis[kind] < 0.5 ? 0.0 : clamp(uPSize * (0.5 + 0.9 * kn) * uPxScale / max(-mv.z, 1e-3), 1.5, 40.0);
+  vCol = mix(uKind[kind] * 0.8 + 0.2, uContrast, pow(kn, 0.7));
   vA = 0.22 + 0.78 * kn;
   gl_Position = projectionMatrix * mv;
 }`;
@@ -148,7 +166,8 @@ void main() {
 const RED = [0.86, 0.10, 0.10], CYAN = [0.40, 0.80, 1.00], PORTAL = [0.30, 0.66, 0.95];
 // X 線の弦長の半分（表裏 2 面で 1 回ずつ減弱させるため）
 const ORGAN_THICK = { liver: 0.06, spleen: 0.025, pancreas: 0.015, stomach: 0.025, kidney_R: 0.025, kidney_L: 0.025, brain: 0.065 };
-const CHAMBER_COL = { heart_ra: [0.45, 0.70, 0.90], heart_rv: [0.45, 0.70, 0.90], heart_la: [0.75, 0.15, 0.15], heart_lv: [0.75, 0.15, 0.15] };
+const CHAMBER_COL = { heart_ra: [0.40, 0.72, 0.95], heart_rv: [0.30, 0.55, 0.95], heart_la: [0.90, 0.30, 0.30], heart_lv: [0.80, 0.12, 0.15] };
+export const CHAMBER_JP = { heart_ra: '右心房', heart_rv: '右心室', heart_la: '左心房', heart_lv: '左心室' };
 
 export class Viewer {
   constructor(canvas, net) {
@@ -164,7 +183,7 @@ export class Viewer {
     this.controls.minDistance = 0.08; this.controls.maxDistance = 6;
     this.controls.zoomToCursor = true;
     this.controls.addEventListener('change', () => { this.dirty = true; this.onCamera && this.onCamera(); });
-    this.mode = 0; this.dirty = true; this.showParticles = true;
+    this.mode = 0; this.dirty = true; this.showParticles = true; this.labels = []; this.showLabels = true;
     const nr = net.rowNames.length;
     this.U = {
       uLut: { value: this._lutTexture(new Float32Array(4 * nr), 1, nr) }, uVel: { value: null },
@@ -173,10 +192,11 @@ export class Viewer {
       uMu: { value: 1.5 }, uLaminar: { value: 1 }, uMottle: { value: 0.6 }, uShade: { value: 0.45 }, uSub: { value: 1 },
       uContrast: { value: new THREE.Color(1.0, 0.85, 0.25) },
       uKind: { value: [RED, CYAN, CYAN, RED, PORTAL, [0.45, 0.70, 0.90], [0.75, 0.15, 0.15]].map(c => new THREE.Vector3(...c)) },
+      uKindVis: { value: [1, 1, 1, 1, 1, 1, 1] },
     };
-    this._velTexture(new Float32Array(net.segs.size).fill(0.1));
     this.tissueGain = 2.5;
     this._buildVessels();
+    this._velTexture(new Float32Array(nr).fill(0.1));
     this._buildParticles();
     this.catheter = new THREE.Group(); this.scene.add(this.catheter);
     this.resize();
@@ -198,6 +218,7 @@ export class Viewer {
       this.U.uVel.value = tx;
     }
     this.vel = vel;
+    this._pieceTimes();
   }
   setResult(r) {
     const old = this.U.uLut.value;
@@ -208,21 +229,18 @@ export class Viewer {
     this.dirty = true;
   }
 
-  // ------------------------------------------------------------ 血管チューブ
+  // ------------------------------------------------------------ 血管チューブ（区間ごと）
   _buildVessels() {
     const net = this.net, segs = [...net.segs.values()].filter(s => !s.hidden && s.kind !== 'H');
-    let nv = 0, ni = 0, np = 0;
     const sides = r => r < 0.0006 ? 6 : r < 0.0015 ? 8 : r < 0.004 ? 12 : 16;
-    for (const s of segs) { const n = s.s.length, m = sides(Math.max(...s.r)); nv += n * m; ni += (n - 1) * m * 6; np += n; }
-    const pos = new Float32Array(3 * nv), nor = new Float32Array(3 * nv), aRow = new Float32Array(nv), aArc = new Float32Array(nv),
-      aRad = new Float32Array(nv), aKind = new Float32Array(nv), idx = new Uint32Array(ni);
-    // 中心線をまとめた配列（ピッキング・粒子用）
+    // 中心線をまとめた配列（ピッキング・粒子用）と、各点の平行移動フレーム
+    let np = 0; for (const s of segs) np += s.s.length;
     const C = { P: new Float32Array(3 * np), Nn: new Float32Array(3 * np), Bn: new Float32Array(3 * np), R: new Float32Array(np), S: new Float32Array(np),
       seg: [], off: new Int32Array(segs.length), cnt: new Int32Array(segs.length) };
-    let v = 0, k = 0, c = 0;
     const T = new THREE.Vector3(), Nv = new THREE.Vector3(), Bv = new THREE.Vector3(), tmp = new THREE.Vector3();
+    let c = 0;
     segs.forEach((s, si) => {
-      const n = s.s.length, x = s.xyz, m = sides(Math.max(...s.r)), v0 = v;
+      const n = s.s.length, x = s.xyz;
       C.seg.push(s); C.off[si] = c; C.cnt[si] = n;
       for (let i = 0; i < n; i++) {
         const a = Math.max(i - 1, 0), b = Math.min(i + 1, n - 1);
@@ -230,29 +248,60 @@ export class Viewer {
         if (i === 0) { tmp.set(Math.abs(T.y) < 0.9 ? 0 : 1, Math.abs(T.y) < 0.9 ? 1 : 0, 0); Nv.crossVectors(T, tmp).normalize(); }
         else { Nv.addScaledVector(T, -Nv.dot(T)).normalize(); }        // 平行移動フレーム（ねじれない）
         Bv.crossVectors(T, Nv);
-        const r = Math.max(s.r[i], 0.0003);
         C.P.set([x[3 * i], x[3 * i + 1], x[3 * i + 2]], 3 * c); C.Nn.set([Nv.x, Nv.y, Nv.z], 3 * c); C.Bn.set([Bv.x, Bv.y, Bv.z], 3 * c);
-        C.R[c] = r; C.S[c] = s.s[i]; c++;
+        C.R[c] = Math.max(s.r[i], 0.0003); C.S[c] = s.s[i]; c++;
+      }
+    });
+    // 区間ごとにリング列を作る（区間の境目では同じ位置・同じ向きのリングを両側に置くので継ぎ目は出ない）
+    const rings = [];
+    segs.forEach((s, si) => {
+      const off = C.off[si], n = C.cnt[si];
+      const at = sq => { let i = 0; while (i < n - 2 && C.S[off + i + 1] < sq) i++; const d = C.S[off + i + 1] - C.S[off + i]; return { i, f: d > 1e-12 ? Math.min(1, Math.max(0, (sq - C.S[off + i]) / d)) : 0, s: sq }; };
+      for (const p of s.pieces) {
+        const list = [at(p.a)];
+        for (let i = 0; i < n; i++) { const sv = C.S[off + i]; if (sv > p.a + 1e-6 && sv < p.b - 1e-6) list.push(i < n - 1 ? { i, f: 0, s: sv } : { i: n - 2, f: 1, s: sv }); }
+        list.push(at(p.b));
+        rings.push([si, p, list]);
+      }
+    });
+    let nv = 0, ni = 0;
+    for (const [si, , list] of rings) { const m = sides(Math.max(...C.seg[si].r)); nv += list.length * m; ni += (list.length - 1) * m * 6; }
+    const pos = new Float32Array(3 * nv), nor = new Float32Array(3 * nv), aRow = new Float32Array(nv), aArc = new Float32Array(nv),
+      aRad = new Float32Array(nv), aKind = new Float32Array(nv), aSeg = new Float32Array(nv), idx = new Uint32Array(ni);
+    let v = 0, k = 0;
+    const P = new THREE.Vector3(), N2 = new THREE.Vector3(), B2 = new THREE.Vector3(), T2 = new THREE.Vector3();
+    for (const [si, p, list] of rings) {
+      const s = C.seg[si], off = C.off[si], m = sides(Math.max(...s.r)), v0 = v;
+      for (const q of list) {
+        const a = off + q.i, b = off + Math.min(q.i + 1, C.cnt[si] - 1), f = q.f;
+        P.set(C.P[3 * a] * (1 - f) + C.P[3 * b] * f, C.P[3 * a + 1] * (1 - f) + C.P[3 * b + 1] * f, C.P[3 * a + 2] * (1 - f) + C.P[3 * b + 2] * f);
+        T2.set(C.P[3 * b] - C.P[3 * a], C.P[3 * b + 1] - C.P[3 * a + 1], C.P[3 * b + 2] - C.P[3 * a + 2]);
+        N2.set(C.Nn[3 * a], C.Nn[3 * a + 1], C.Nn[3 * a + 2]);
+        if (T2.lengthSq() > 1e-14) { T2.normalize(); N2.addScaledVector(T2, -N2.dot(T2)).normalize(); B2.crossVectors(T2, N2); }
+        else B2.set(C.Bn[3 * a], C.Bn[3 * a + 1], C.Bn[3 * a + 2]);
+        const r = C.R[a] * (1 - f) + C.R[b] * f;
         for (let j = 0; j < m; j++) {
           const th = 2 * Math.PI * j / m, cs = Math.cos(th), sn = Math.sin(th);
-          const nx = cs * Nv.x + sn * Bv.x, ny = cs * Nv.y + sn * Bv.y, nz = cs * Nv.z + sn * Bv.z;
-          pos[3 * v] = x[3 * i] + r * nx; pos[3 * v + 1] = x[3 * i + 1] + r * ny; pos[3 * v + 2] = x[3 * i + 2] + r * nz;
+          const nx = cs * N2.x + sn * B2.x, ny = cs * N2.y + sn * B2.y, nz = cs * N2.z + sn * B2.z;
+          pos[3 * v] = P.x + r * nx; pos[3 * v + 1] = P.y + r * ny; pos[3 * v + 2] = P.z + r * nz;
           nor[3 * v] = nx; nor[3 * v + 1] = ny; nor[3 * v + 2] = nz;
-          aRow[v] = s.row; aArc[v] = s.s[i]; aRad[v] = r; aKind[v] = s.code; v++;
+          aRow[v] = p.row; aArc[v] = q.s - p.a; aRad[v] = r; aKind[v] = s.code; aSeg[v] = s.row; v++;
         }
       }
-      for (let i = 0; i < n - 1; i++) for (let j = 0; j < m; j++) {
+      for (let i = 0; i < list.length - 1; i++) for (let j = 0; j < m; j++) {
         const a = v0 + i * m + j, b = v0 + i * m + (j + 1) % m, cc = a + m, d = b + m;
         idx[k++] = a; idx[k++] = cc; idx[k++] = b; idx[k++] = b; idx[k++] = cc; idx[k++] = d;
       }
-    });
+    }
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
     g.setAttribute('aRow', new THREE.BufferAttribute(aRow, 1)); g.setAttribute('aArc', new THREE.BufferAttribute(aArc, 1));
     g.setAttribute('aRad', new THREE.BufferAttribute(aRad, 1)); g.setAttribute('aKind', new THREE.BufferAttribute(aKind, 1));
+    g.setAttribute('aSeg', new THREE.BufferAttribute(aSeg, 1));
     g.setIndex(new THREE.BufferAttribute(idx, 1));
     g.computeBoundingSphere();
-    this.vesselMat = new THREE.ShaderMaterial({ uniforms: Object.assign({ uWallOp: { value: 0.6 } }, this.U), vertexShader: VESSEL_VS, fragmentShader: VESSEL_FS, transparent: true });
+    this.vesselMat = new THREE.ShaderMaterial({ uniforms: Object.assign({ uWallOp: { value: 0.6 }, uRoadmap: { value: 0 },
+      uHoverSeg: { value: -1 }, uSelSeg: { value: -1 } }, this.U), vertexShader: VESSEL_VS, fragmentShader: VESSEL_FS, transparent: true });
     this.vessels = new THREE.Mesh(g, this.vesselMat); this.vessels.renderOrder = 1; this.vessels.frustumCulled = false;
     this.scene.add(this.vessels);
     this.C = C; this.visibleSegs = segs;
@@ -265,37 +314,47 @@ export class Viewer {
       const rm = s.r.reduce((a, b) => a + b, 0) / s.r.length;
       if (rm < 0.0008) return;
       const n = Math.max(1, Math.round(s.L / spacing * Math.min(2, rm / 0.002 + 0.5)));
-      for (let i = 0; i < n; i++) list.push([si, Math.random() * s.L, Math.sqrt(Math.random()) * 0.85, Math.random() * 2 * Math.PI]);
+      for (let i = 0; i < n; i++) list.push([si, Math.random(), Math.sqrt(Math.random()) * 0.85, Math.random() * 2 * Math.PI]);
     });
     const n = list.length;
-    this.P = { n, si: new Int32Array(n), L0: new Float32Array(n), rho: new Float32Array(n), th: new Float32Array(n) };
-    list.forEach((p, i) => { this.P.si[i] = p[0]; this.P.L0[i] = p[1]; this.P.rho[i] = p[2]; this.P.th[i] = p[3]; });
-    const g = new THREE.BufferGeometry(), aRow = new Float32Array(n), aKind = new Float32Array(n);
-    for (let i = 0; i < n; i++) { const s = C.seg[this.P.si[i]]; aRow[i] = s.row; aKind[i] = s.code; }
+    this.P = { n, si: new Int32Array(n), ph: new Float32Array(n), rho: new Float32Array(n), th: new Float32Array(n) };
+    list.forEach((p, i) => { this.P.si[i] = p[0]; this.P.ph[i] = p[1]; this.P.rho[i] = p[2]; this.P.th[i] = p[3]; });
+    const g = new THREE.BufferGeometry(), aKind = new Float32Array(n);
+    for (let i = 0; i < n; i++) aKind[i] = C.seg[this.P.si[i]].code;
     g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(3 * n), 3));
     g.setAttribute('aTau', new THREE.BufferAttribute(new Float32Array(n), 1));
-    g.setAttribute('aRow', new THREE.BufferAttribute(aRow, 1)); g.setAttribute('aKind', new THREE.BufferAttribute(aKind, 1));
+    g.setAttribute('aRow', new THREE.BufferAttribute(new Float32Array(n), 1)); g.setAttribute('aKind', new THREE.BufferAttribute(aKind, 1));
     this.partMat = new THREE.ShaderMaterial({ uniforms: Object.assign({ uPSize: { value: 0.0011 }, uPxScale: { value: 1000 } }, this.U),
-      vertexShader: PART_VS, fragmentShader: PART_FS, transparent: true, depthWrite: false,
-      blending: THREE.AdditiveBlending });
+      vertexShader: PART_VS, fragmentShader: PART_FS, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending });
     this.particles = new THREE.Points(g, this.partMat); this.particles.frustumCulled = false; this.particles.renderOrder = 0;
     this.scene.add(this.particles);
   }
+  // 区間ごとの通過時間（流速が変わったら作り直す）
+  _pieceTimes() {
+    if (!this.C) return;
+    this.segTime = this.C.seg.map(s => {
+      let cum = 0; const tc = [];
+      for (const p of s.pieces) { const v = Math.max(this.vel[p.row] || 0.1, 1e-3); tc.push([cum, p.a, v, p.row]); cum += (p.b - p.a) / v; }
+      return { T: Math.max(cum, 1e-6), tc };
+    });
+  }
   _updateParticles(t) {
-    const P = this.P, C = this.C, g = this.particles.geometry, pos = g.attributes.position.array, tau = g.attributes.aTau.array;
+    const P = this.P, C = this.C, g = this.particles.geometry, pos = g.attributes.position.array, tau = g.attributes.aTau.array, rows = g.attributes.aRow.array;
     const lam = this.U.uLaminar.value > 0.5;
     for (let i = 0; i < P.n; i++) {
-      const si = P.si[i], s = C.seg[si], off = C.off[si], cnt = C.cnt[si], Lseg = s.L;
-      const vp = (this.vel ? this.vel[s.row] : 0.1) * (lam ? 2 * (1 - P.rho[i] * P.rho[i]) : 1);
-      let L = (P.L0[i] + vp * t) % Lseg;
+      const si = P.si[i], off = C.off[si], cnt = C.cnt[si], st = this.segTime[si];
+      const f = lam ? 2 * (1 - P.rho[i] * P.rho[i]) : 1;         // 層流: 中心ほど速い
+      const u = ((P.ph[i] * st.T + t * f) % st.T + st.T) % st.T;   // 平均流速で測った血管内の時刻
+      let k = st.tc.length - 1; while (k > 0 && st.tc[k][0] > u) k--;
+      const [c0, a0, v0, row] = st.tc[k], L = a0 + (u - c0) * v0;
       let lo = 0, hi = cnt - 1;                     // 弧長で二分探索
       while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (C.S[off + mid] <= L) lo = mid; else hi = mid; }
-      const a = off + lo, b = off + hi, f = Math.min(1, Math.max(0, (L - C.S[a]) / Math.max(C.S[b] - C.S[a], 1e-9)));
-      const rr = (C.R[a] * (1 - f) + C.R[b] * f) * P.rho[i], cs = Math.cos(P.th[i]) * rr, sn = Math.sin(P.th[i]) * rr;
-      for (let q = 0; q < 3; q++) pos[3 * i + q] = C.P[3 * a + q] * (1 - f) + C.P[3 * b + q] * f + cs * C.Nn[3 * a + q] + sn * C.Bn[3 * a + q];
-      tau[i] = L / Math.max(vp, 1e-3);
+      const a = off + lo, b = off + hi, fr = Math.min(1, Math.max(0, (L - C.S[a]) / Math.max(C.S[b] - C.S[a], 1e-9)));
+      const rr = (C.R[a] * (1 - fr) + C.R[b] * fr) * P.rho[i], cs = Math.cos(P.th[i]) * rr, sn = Math.sin(P.th[i]) * rr;
+      for (let q = 0; q < 3; q++) pos[3 * i + q] = C.P[3 * a + q] * (1 - fr) + C.P[3 * b + q] * fr + cs * C.Nn[3 * a + q] + sn * C.Bn[3 * a + q];
+      tau[i] = (u - c0) / f; rows[i] = row;
     }
-    g.attributes.position.needsUpdate = true; g.attributes.aTau.needsUpdate = true;
+    g.attributes.position.needsUpdate = true; g.attributes.aTau.needsUpdate = true; g.attributes.aRow.needsUpdate = true;
   }
 
   // ------------------------------------------------------------ 骨・臓器（glTF）
@@ -304,7 +363,7 @@ export class Viewer {
     const prog = (k) => (e) => { got[k] = e.loaded; onProgress && onProgress((got.organs || 0) + (got.skeleton || 0), sizes.organs + sizes.skeleton); };
     const [org, skel] = await Promise.all([
       loader.loadAsync('data/organs.glb', prog('organs')), loader.loadAsync('data/skeleton.glb', prog('skeleton'))]);
-    this.organs = new THREE.Group(); this.tissueMats = [];
+    this.organs = new THREE.Group(); this.tissueMats = []; this.chamberCenters = {};
     const rowOf = Object.fromEntries(net.rowNames.map((n, i) => [n, i]));
     org.scene.traverse(o => {
       if (!o.isMesh) return;
@@ -314,15 +373,19 @@ export class Viewer {
       const col = isCh ? CHAMBER_COL[name] : (net.TISSUES[name] ? net.TISSUES[name][3] : [0.7, 0.4, 0.4]);
       const m = new THREE.ShaderMaterial({ uniforms: Object.assign({
         uRow: { value: row }, uColor: { value: new THREE.Color(...col) }, uThick: { value: isCh ? 0.02 : (ORGAN_THICK[name] || 0.025) },
-        uGain: { value: 1 }, uOp: { value: 0.22 }, uMonoOp: { value: 0.8 } }, this.U),
+        uGain: { value: 1 }, uOp: { value: isCh ? 0.5 : 0.22 }, uMonoOp: { value: isCh ? 1 : 0.8 }, uRim: { value: isCh ? 1 : 0.3 },
+        uXScale: { value: isCh ? 1 : 0.3 } }, this.U),
         vertexShader: TISSUE_VS, fragmentShader: TISSUE_FS, transparent: true, depthWrite: false });
       m.userData = { chamber: isCh, name };
       const g = o.geometry.clone(); o.updateWorldMatrix(true, false); g.applyMatrix4(o.matrixWorld);
       if (!g.attributes.normal) g.computeVertexNormals();          // organs.glb は法線なし
-      const mesh = new THREE.Mesh(g, m); mesh.name = name; mesh.renderOrder = 2;
+      const mesh = new THREE.Mesh(g, m); mesh.name = name; mesh.renderOrder = isCh ? 1.5 : 2;
+      if (isCh) { g.computeBoundingBox(); this.chamberCenters[name] = g.boundingBox.getCenter(new THREE.Vector3()); }
       this.organs.add(mesh); this.tissueMats.push(m);
     });
     this.scene.add(this.organs);
+    const cs = Object.values(this.chamberCenters);
+    this.heartCenter = cs.length ? cs.reduce((a, b) => a.clone().add(b)).multiplyScalar(1 / cs.length) : ISO.clone();
     const bones = [], skin = [];
     skel.scene.updateMatrixWorld(true);
     skel.scene.traverse(o => {
@@ -330,9 +393,9 @@ export class Viewer {
       const g = o.geometry.clone(); g.applyMatrix4(o.matrixWorld);
       for (const k of Object.keys(g.attributes)) if (k !== 'position' && k !== 'normal') g.deleteAttribute(k);
       if (!g.attributes.normal) g.computeVertexNormals();
-      (o.name === 'skin' ? skin : bones).push(g.index ? g : g);
+      (o.name === 'skin' ? skin : bones).push(g);
     });
-    const merge = (arr) => { try { return mergeGeometries(arr.map(g => g.index ? g : g), false); } catch (e) { return null; } };
+    const merge = (arr) => { try { return mergeGeometries(arr, false); } catch (e) { return null; } };
     const mk = (geoms, U) => {
       const m = new THREE.ShaderMaterial({ uniforms: Object.assign(U, this.U), vertexShader: TISSUE_VS, fragmentShader: SOLID_FS, transparent: true, depthWrite: false });
       const grp = new THREE.Group(), mg = merge(geoms);
@@ -347,6 +410,24 @@ export class Viewer {
     this.scene.add(this.bones, this.skin);
     this.setMode(this.modeName || 'COLOR');
     this.dirty = true;
+  }
+  // 心腔の名前ラベル（HTML）
+  attachLabels(container) {
+    for (const [k, p] of Object.entries(this.chamberCenters || {})) {
+      const el = document.createElement('div'); el.className = 'chlabel'; el.textContent = CHAMBER_JP[k];
+      container.append(el); this.labels.push({ el, p, key: k });
+    }
+  }
+  _updateLabels() {
+    const w = this.canvas.clientWidth, h = this.canvas.clientHeight;
+    const near = this.camera.position.distanceTo(this.heartCenter || ISO) < 0.65;
+    for (const L of this.labels) {
+      const on = this.showLabels && near && this.mode !== 2 && this.organs && this.organs.visible;
+      const v = L.p.clone().project(this.camera);
+      const vis = on && v.z < 1 && Math.abs(v.x) < 1.05 && Math.abs(v.y) < 1.05;
+      L.el.style.display = vis ? '' : 'none';
+      if (vis) L.el.style.transform = `translate(${((v.x + 1) / 2 * w).toFixed(1)}px, ${((1 - v.y) / 2 * h).toFixed(1)}px) translate(-50%, -50%)`;
+    }
   }
 
   // ------------------------------------------------------------ 表示モード
@@ -390,27 +471,34 @@ export class Viewer {
     if (p.subtract !== undefined) U.uSub.value = p.subtract ? 1 : 0;
     if (p.contrast) U.uContrast.value.setRGB(...p.contrast);
     if (p.wallOpacity !== undefined) this.vesselMat.uniforms.uWallOp.value = p.wallOpacity;
+    if (p.roadmap !== undefined) this.vesselMat.uniforms.uRoadmap.value = p.roadmap ? 1 : 0;
+    if (p.kindVis) { const kv = p.kindVis; U.uKindVis.value = [kv.A, kv.V, kv.PA, kv.PV, kv.PO, 1, 1].map(b => b ? 1 : 0); }
     if (p.pulmByType !== undefined) {
       const [pa, pv] = p.pulmByType ? [RED, CYAN] : [CYAN, RED];
       U.uKind.value[2].set(...pa); U.uKind.value[3].set(...pv);
     }
     if (p.tissueGain !== undefined) this.tissueGain = p.tissueGain;
-    for (const m of this.tissueMats || []) m.uniforms.uGain.value = m.userData.chamber ? 1 : this.tissueGain;
+    for (const m of this.tissueMats || []) if (!m.userData.chamber) m.uniforms.uGain.value = this.tissueGain;
     if (p.boneOpacity !== undefined && this.boneMat) { this.boneMat.uniforms.uOp.value = p.boneOpacity; this.boneMat.uniforms.uXAtt.value = 1.4 * p.boneOpacity; }
-    if (p.organOpacity !== undefined) for (const m of this.tissueMats || []) m.uniforms.uOp.value = p.organOpacity;
+    if (p.organOpacity !== undefined) for (const m of this.tissueMats || []) if (!m.userData.chamber) { m.uniforms.uOp.value = p.organOpacity; m.uniforms.uXScale.value = p.organOpacity / 0.22 * 0.3; }
+    if (p.heartOpacity !== undefined) for (const m of this.tissueMats || []) if (m.userData.chamber) m.uniforms.uOp.value = p.heartOpacity;
     if (p.showBones !== undefined && this.bones) this.bones.visible = p.showBones;
     if (p.showOrgans !== undefined && this.organs) this.organs.visible = p.showOrgans;
     if (p.showSkin !== undefined && this.skin) this.skin.visible = p.showSkin;
     if (p.showParticles !== undefined) { this.showParticles = p.showParticles; this.particles.visible = this.mode === 0 && p.showParticles; }
+    if (p.showLabels !== undefined) this.showLabels = p.showLabels;
     if (p.particleSize !== undefined) this.partMat.uniforms.uPSize.value = p.particleSize * 1e-3;
     if (p.invert !== undefined) { this.invert = p.invert; this._bg(); }
     this.dirty = true;
   }
   setTime(t) { if (this.U.uTime.value !== t) { this.U.uTime.value = t; this.dirty = true; } }
+  setHover(segRow) { if (this.vesselMat.uniforms.uHoverSeg.value !== segRow) { this.vesselMat.uniforms.uHoverSeg.value = segRow; this.dirty = true; } }
+  setSelected(segRow) { if (this.vesselMat.uniforms.uSelSeg.value !== segRow) { this.vesselMat.uniforms.uSelSeg.value = segRow; this.dirty = true; } }
 
   // ------------------------------------------------------------ カテーテル
   setCatheter(path, frMm) {
     for (const o of [...this.catheter.children]) { o.geometry.dispose(); this.catheter.remove(o); }
+    this.tipPoint = null;
     if (!path || path.length < 2) { this.dirty = true; return; }
     if (!this.cathMat) {
       const mk = (col, hu, att) => new THREE.ShaderMaterial({ uniforms: Object.assign({ uColor: { value: new THREE.Color(...col) },
@@ -428,6 +516,10 @@ export class Viewer {
     this.catheter.add(tube, tip);
     this.tipPoint = tip.position.clone();
     this.dirty = true;
+  }
+  screenOf(p) {
+    const rect = this.canvas.getBoundingClientRect(), v = p.clone().project(this.camera);
+    return { x: rect.left + (v.x + 1) / 2 * rect.width, y: rect.top + (1 - v.y) / 2 * rect.height, behind: v.z > 1 };
   }
 
   // ------------------------------------------------------------ C アーム（LAO/RAO・CRA/CAU）
@@ -453,15 +545,15 @@ export class Viewer {
   }
 
   // ------------------------------------------------------------ ピッキング（視線に最も近い血管中心線）
-  pick(clientX, clientY, filter = null, pxTol = 14) {
+  pick(clientX, clientY, filter = null, pxTol = 16) {
     const rect = this.canvas.getBoundingClientRect();
     const ndc = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
     const rc = new THREE.Raycaster(); rc.setFromCamera(ndc, this.camera);
-    const o = rc.ray.origin, d = rc.ray.direction, C = this.C;
+    const o = rc.ray.origin, d = rc.ray.direction, C = this.C, vis = this.U.uKindVis.value;
     const focal = (rect.height / 2) / Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2);
     let best = null, bs = pxTol / focal;
     C.seg.forEach((s, si) => {
-      if (filter && !filter(s)) return;
+      if (!vis[s.code] || (filter && !filter(s))) return;
       const off = C.off[si];
       for (let i = 0; i < C.cnt[si]; i++) {
         const j = off + i, px = C.P[3 * j] - o.x, py = C.P[3 * j + 1] - o.y, pz = C.P[3 * j + 2] - o.z;
@@ -471,6 +563,7 @@ export class Viewer {
         if (sc < bs) { bs = sc; best = { name: s.name, s: C.S[j], seg: s, point: [C.P[3 * j], C.P[3 * j + 1], C.P[3 * j + 2]] }; }
       }
     });
+    if (best) best.r = radiusAt(best.seg, best.s);
     return best;
   }
 
@@ -482,11 +575,14 @@ export class Viewer {
     this.partMat.uniforms.uPxScale.value = h * this.renderer.getPixelRatio() / (2 * Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2));
     this.dirty = true;
   }
-  setFov(deg) { this.camera.fov = deg; this.camera.updateProjectionMatrix(); this.resize(); }
   frame(simTime, force = false) {
     this.controls.update();
-    if (this.particles.visible && (this.dirty || force)) this._updateParticles(simTime);
-    if (this.dirty || force) { this.renderer.render(this.scene, this.camera); this.dirty = false; return true; }
+    if (this.dirty || force) {
+      if (this.particles.visible) this._updateParticles(simTime);
+      this.renderer.render(this.scene, this.camera); this.dirty = false;
+      this._updateLabels();
+      return true;
+    }
     return false;
   }
 }

@@ -1,6 +1,7 @@
-// network.js ― 血管ネットワーク上の造影剤輸送。Blender 版 network.py の移植
+// network.js ― 血管ネットワーク上の造影剤輸送（Blender 版 network.py をもとに Web 版で改良）
 //  分配系（動脈・肺動脈）: 根元の濃度曲線を 経路長÷流速 だけ遅らせて配る
-//  収集系（静脈・肺静脈・門脈）: 支流と灌流領域からの流入を流量で重み付け混合
+//  収集系（静脈・肺静脈・門脈）: 支流が合流する地点ごとに区間を分け、区間の入口で流量重み付け混合する
+//    （合流点より上流は、その支流の造影剤で染まらない。流量も区間ごとに増えるので流速も変わる）
 //  選択的動注: 先端濃度 = C0·R/(R+Q)。R>Q なら親血管へ逆流
 import { shift, arange, ORGANS, HU_PER_MGI, BLOOD_T1, TISSUE_T1_SCALE, mriSignal } from './pk.js';
 
@@ -8,6 +9,15 @@ const DIST = new Set(['A', 'PA', 'POB']);
 const COLL = new Set(['V', 'PV', 'PO']);
 export const KIND_CODE = { A: 0, V: 1, PA: 2, PV: 3, PO: 4, POB: 4, H_R: 5, H_L: 6 };
 const BLOOD_HU0 = 40;
+// 毛細血管〜細静脈を通る分の遅れ（秒）。臓器の区画モデルは入ってすぐ出始めるため、静脈の染まり始めを現実に近づける
+export const TISSUE_TRANSIT = { brain: 3, kidney: 2, upper_ext: 6, lower_ext: 10, splanchnic: 3, rest: 6, myocardium: 2, liver: 3 };
+// 血管ごとの半径の上限（mm, 解剖学的な目安）。元データの太すぎる血管で段差が出るのを防ぐ
+const NAMED_MAX_R = {
+  'Right renal artery': 3.0, 'Left renal artery': 3.0, 'Splenic artery': 3.0, 'Common hepatic artery': 3.0, 'Proper hepatic artery': 2.2,
+  'Superior mesenteric artery': 3.5, 'Common iliac artery': 5.5, 'External iliac artery': 4.2, 'Internal iliac artery': 3.4, 'Internal carotid artery': 2.8, 'External carotid artery': 2.3, 'Superior medial genicular artery': 1.0,
+  'Right renal vein': 5.0, 'Left renal vein': 5.0, 'Superior mesenteric vein': 4.5, 'Splenic vein': 4.0,
+};
+const CHAMBER_CURVE = { heart_ra: 'ra', heart_rv: 'rv', heart_la: 'la', heart_lv: 'lv' };
 
 function arclen(xyz) {
   const n = xyz.length / 3, s = new Float64Array(n);
@@ -30,13 +40,19 @@ export function nearestOnPolyline(xyz, s, q) {
   }
   return best;
 }
-function pointAt(xyz, s, sq) {
+export function pointAt(xyz, s, sq) {
   const n = s.length;
   if (sq <= 0) return [xyz[0], xyz[1], xyz[2]];
   if (sq >= s[n - 1]) return [xyz[3 * n - 3], xyz[3 * n - 2], xyz[3 * n - 1]];
   let i = 0; while (i < n - 2 && s[i + 1] < sq) i++;
   const f = (sq - s[i]) / Math.max(s[i + 1] - s[i], 1e-12);
   return [0, 1, 2].map(k => xyz[3 * i + k] * (1 - f) + xyz[3 * i + 3 + k] * f);
+}
+export function radiusAt(sg, sq) {
+  const n = sg.s.length; if (sq <= 0) return sg.r[0]; if (sq >= sg.L) return sg.r[n - 1];
+  let i = 0; while (i < n - 2 && sg.s[i + 1] < sq) i++;
+  const f = (sq - sg.s[i]) / Math.max(sg.s[i + 1] - sg.s[i], 1e-12);
+  return sg.r[i] * (1 - f) + sg.r[i + 1] * f;
 }
 function slicePolyline(xyz, s, s0, s1) {
   const lo = Math.min(s0, s1), hi = Math.max(s0, s1), pts = [pointAt(xyz, s, lo)];
@@ -46,6 +62,7 @@ function slicePolyline(xyz, s, s0, s1) {
 }
 const zeros = n => new Float64Array(n);
 const mean = a => { let s = 0; for (const v of a) s += v; return s / a.length; };
+const baseName = n => n.split('#')[0].replace(/\.(r|l)$/, '');
 
 export class Network {
   constructor(data) {
@@ -62,7 +79,7 @@ export class Network {
       const code = d.kind === 'H' ? (d.src === 'rh' ? KIND_CODE.H_R : KIND_CODE.H_L) : KIND_CODE[d.kind];
       this.segs.set(d.name, { name: d.name, jp: d.jp, kind: d.kind, parent: d.parent, xyz, r, attach, side: d.side || '',
         terr: d.terr || null, drains, src: d.src || null, children: [], s: null, L: 0, s_j: 0, flow: 0, vel: 0.1, T: 0,
-        row: 0, code, hidden: !!d.hidden, isDist: DIST.has(d.kind), isColl: COLL.has(d.kind) });
+        row: 0, code, hidden: !!d.hidden, isDist: DIST.has(d.kind), isColl: COLL.has(d.kind), pieces: null });
     }
     let i = 0;
     for (const sg of this.segs.values()) {
@@ -70,10 +87,11 @@ export class Network {
       if (sg.parent) this.segs.get(sg.parent).children.push(sg.name);
     }
     this.tissueNames = Object.keys(this.TISSUES);
-    this.rowNames = [...this.segs.keys(), ...this.tissueNames.map(k => 'tissue:' + k)];
     this.portalRoot = this.segs.has(M.portal_root) ? M.portal_root : null;
     this.drainFb = this._drainFallback();
     this._geometryChanged();
+    this._cleanRadii();
+    this._buildPieces();
   }
   _drainFallback() {
     const have = new Set();
@@ -101,6 +119,84 @@ export class Network {
       sg.s = arclen(sg.xyz); sg.L = sg.s[sg.s.length - 1];
     }
   }
+  // 半径の整理: 子血管は合流点で親より太くならない（主な続き 1.0 倍、側枝 0.8 倍まで）、
+  // 動脈は下流ほど、静脈は上流ほど太くならない、名前ごとの上限、軽い平滑化
+  _cleanRadii() {
+    const segs = this.segs, order = [];
+    const roots = [...segs.values()].filter(s => !s.parent).map(s => s.name), q = [...roots];
+    while (q.length) { const n = q.shift(); order.push(n); q.push(...segs.get(n).children); }
+    for (const n of order) {
+      const sg = segs.get(n); if (sg.kind === 'H') continue;
+      const nr = sg.r.length, r = sg.r;
+      // 3 点の移動平均で細かなギザギザを消す
+      if (nr >= 3) { const o = r.slice(); for (let i = 1; i < nr - 1; i++) r[i] = (o[i - 1] + 2 * o[i] + o[i + 1]) / 4; }
+      const named = (NAMED_MAX_R[baseName(n)] || 1e9) * 1e-3;
+      let cap = named;
+      const par = sg.parent ? segs.get(sg.parent) : null;
+      if (par && par.kind !== 'H') {
+        const sibs = par.children.map(c => segs.get(c)).filter(c => c.isColl === sg.isColl);
+        const endR = c => c.isColl ? c.r[c.r.length - 1] : c.r[0];
+        const myR = endR(sg), rp = radiusAt(par, sg.s_j);
+        const isMain = sibs.every(c => endR(c) <= myR + 1e-9);
+        // 親の端で 2 本以上に分かれる（分岐部）ときは、どちらも親より細く（マレーの法則で約 0.8 倍）
+        const atEnd = c => sg.isColl ? c.s_j < 0.005 : c.s_j > par.L - 0.005;
+        const fork = atEnd(sg) && sibs.filter(c => atEnd(c) && endR(c) >= 0.5 * rp).length >= 2;
+        cap = Math.min(cap, rp * (fork ? 0.82 : isMain ? 1.0 : 0.8));
+      }
+      // 動脈は下流へ、静脈は上流へ向かって太くならない（合流点の半径の 1.05 倍まで）
+      if (sg.isColl) {
+        r[nr - 1] = Math.min(r[nr - 1], cap);
+        const lim = r[nr - 1] * 1.05;
+        for (let k = 0; k < nr - 1; k++) r[k] = Math.min(r[k], lim, named);
+      } else {
+        r[0] = Math.min(r[0], cap);
+        const lim = r[0] * 1.05;
+        for (let k = 1; k < nr; k++) r[k] = Math.min(r[k], lim, named);
+      }
+    }
+  }
+  // 収集系の血管を、太い支流の合流点で区間に分ける
+  _buildPieces() {
+    const segs = this.segs, extra = [], drainSegs = new Set(Object.values(this.drainFb));
+    this.injectionSites = new Set(Object.values(this.meta.injection_sites || {}));
+    for (const sg of segs.values()) {
+      const kids = sg.children.map(c => segs.get(c)).filter(c => c.isColl === sg.isColl && sg.isColl);
+      let bounds = [];
+      if (sg.isColl) {
+        const sig = kids.filter(c => c.s_j > 0.004 && c.s_j < sg.L - 0.004 && c.r[c.r.length - 1] >= 0.35 * radiusAt(sg, c.s_j))
+          .map(c => c.s_j).sort((a, b) => a - b);
+        for (const s of sig) if (!bounds.length || s - bounds[bounds.length - 1] > 0.006) bounds.push(s);
+        bounds = bounds.filter((b, i) => (b - (i ? bounds[i - 1] : 0)) > 0.003 && sg.L - b > 0.003);
+      }
+      const edges = [0, ...bounds, sg.L];
+      sg.pieces = [];
+      for (let k = 0; k < edges.length - 1; k++) {
+        const key = k === 0 ? sg.name : `${sg.name}@${k}`;
+        sg.pieces.push({ k, a: edges[k], b: edges[k + 1], key, row: -1, vel: 0.1, T: 0, flow: 0, kids: [] });
+        if (k > 0) extra.push(sg.pieces[k]);
+      }
+      // 区切りに使った太い支流はその地点で、細い支流は「その支流を含む区間」の入口で混ぜる（流量が小さいので上流側への影響は小さい）
+      sg.kidsEnd = [];
+      for (const c of kids) {
+        if (c.s_j >= sg.L - 0.004 && sg.L > 0.008) { sg.kidsEnd.push(c.name); continue; }
+        let k = 0; for (let j = 0; j < bounds.length; j++) if (bounds[j] <= c.s_j + 0.006) k = j + 1;
+        sg.pieces[k].kids.push(c.name);
+      }
+      // 区間 0 の入口に何も流れ込まない（元データで上流側がつながっていない）ときは、次の合流を入口に寄せる
+      const startFed = sg.drains.length || drainSegs.has(sg.name) || (this.meta.venous_extra || {})[sg.name] || this.injectionSites.has(sg.name);
+      while (sg.isColl && !startFed && !sg.pieces[0].kids.length) {
+        if (sg.pieces.length > 1) { const p1 = sg.pieces.splice(1, 1)[0]; sg.pieces[0].kids.push(...p1.kids); sg.pieces[0].b = p1.b; extra.splice(extra.indexOf(p1), 1); }
+        else if (sg.kidsEnd.length) { sg.pieces[0].kids.push(...sg.kidsEnd); sg.kidsEnd = []; }
+        else break;
+      }
+      sg.pieces.forEach((p, k) => { p.k = k; p.key = k === 0 ? sg.name : `${sg.name}@${k}`; });
+      sg.pieces[0].row = sg.row;
+    }
+    const nseg = segs.size, ntis = this.tissueNames.length;
+    extra.forEach((p, i) => { p.row = nseg + ntis + i; });
+    this.rowNames = [...segs.keys(), ...this.tissueNames.map(k => 'tissue:' + k), ...extra.map(p => p.key)];
+    this.nPieceRows = extra.length;
+  }
   distRoots() {
     const out = [];
     for (const [n, s] of this.segs) if (s.isDist && s.kind !== 'POB' && (!s.parent || this.segs.get(s.parent).kind === 'H')) out.push([n, s.src]);
@@ -118,6 +214,13 @@ export class Network {
       for (let i = ch.length - 1; i >= 0; i--) stack.push([ch[i], false]);
     }
     return out;
+  }
+  _pieceVel(sg, p, q) {
+    let rm = 0, n = 0;
+    for (let i = 0; i < sg.s.length; i++) if (sg.s[i] >= p.a - 1e-9 && sg.s[i] <= p.b + 1e-9) { rm += sg.r[i]; n++; }
+    rm = n ? rm / n : radiusAt(sg, (p.a + p.b) / 2);
+    const v = q > 0 ? q * 1e-6 / (Math.PI * rm * rm) : 0.05;
+    return Math.min(0.8, Math.max(0.02, v));
   }
 
   computeFlows(co, injSite = null, injRate = 0) {
@@ -154,10 +257,14 @@ export class Network {
       const sg = segs.get(n); let q = 0;
       for (const [, qq] of this.drainQ.get(n) || []) q += qq;
       if (vex[n]) q += vex[n][1] * co;
-      for (const c of sg.children) if (segs.get(c).isColl) q += segs.get(c).flow;
+      if (n === injSite) q += injRate;
+      for (const p of sg.pieces) {
+        for (const c of p.kids) q += segs.get(c).flow;
+        p.flow = q;
+      }
+      for (const c of sg.kidsEnd) q += segs.get(c).flow;
       sg.flow = q;
     }
-    if (injSite && injRate > 0) { let n = injSite; while (n && segs.get(n).isColl) { segs.get(n).flow += injRate; n = segs.get(n).parent; } }
     const pob = this.pob().map(c => segs.get(c));
     if (pob.length) {
       const pq = segs.get(this.portalRoot).flow, w = pob.map(s => s.r[0] ** 3), ws = w.reduce((a, b) => a + b, 0);
@@ -165,11 +272,20 @@ export class Network {
     }
     for (const sg of segs.values()) if (sg.kind === 'H') sg.flow = co;
     for (const sg of segs.values()) {
-      const rm = mean(sg.r);
-      const v = sg.flow > 0 ? sg.flow * 1e-6 / (Math.PI * rm * rm) : 0.05;
-      sg.vel = sg.kind === 'H' ? 0.5 : Math.min(0.8, Math.max(0.02, v));
-      sg.T = sg.L / sg.vel;
+      if (sg.kind === 'H') { sg.vel = 0.5; sg.T = sg.L / sg.vel; for (const p of sg.pieces) { p.vel = 0.5; p.T = (p.b - p.a) / 0.5; } continue; }
+      sg.T = 0;
+      for (const p of sg.pieces) {
+        p.vel = this._pieceVel(sg, p, sg.isColl ? p.flow : sg.flow);
+        p.T = (p.b - p.a) / p.vel; sg.T += p.T;
+      }
+      sg.vel = sg.L / Math.max(sg.T, 1e-9);
     }
+  }
+  // 行ごとの流速（GPU 用）
+  rowVel() {
+    const v = new Float32Array(this.rowNames.length);
+    for (const sg of this.segs.values()) for (const p of sg.pieces) v[p.row] = p.vel;
+    return v;
   }
   flowAt(name, sq) {
     const sg = this.segs.get(name), leak = (this.meta.aortic_leak || {})[name] || 0;
@@ -177,42 +293,74 @@ export class Network {
     for (const c of sg.children) { const cs = this.segs.get(c); if (cs.isDist && cs.s_j < sq - 1e-6) q -= cs.flow; }
     return Math.max(q, 1e-3);
   }
-  timeToRoot(name) {
-    let sg = this.segs.get(name), tt = sg.T;
-    while (sg.parent && this.segs.get(sg.parent).isColl) { const par = this.segs.get(sg.parent); tt += (par.L - sg.s_j) / par.vel; sg = par; }
+  // 位置 s から血管の終わりまでの所要時間
+  timeFrom(sg, s) {
+    let tt = 0;
+    for (const p of sg.pieces) { const lo = Math.max(p.a, s); if (p.b > lo) tt += (p.b - lo) / p.vel; }
     return tt;
   }
+  timeToRoot(name) {
+    let sg = this.segs.get(name), tt = sg.T;
+    while (sg.parent && this.segs.get(sg.parent).isColl) { const par = this.segs.get(sg.parent); tt += this.timeFrom(par, sg.s_j); sg = par; }
+    return tt;
+  }
+  // 収集系（静脈）を末梢から心臓へ向けて区間ごとに混合する。startIn(n, num, den) で区間 0 の入口の流入を足す
+  _collect(roots, t, rows, startIn) {
+    const nt = t.length, segs = this.segs, endC = new Map(), endQ = new Map();
+    const addKids = (kids, num, den) => {
+      for (const c of kids) { const ec = endC.get(c), eq = endQ.get(c); if (!ec) continue; for (let k = 0; k < nt; k++) { num[k] += eq[k] * ec[k]; den[k] += eq[k]; } }
+    };
+    for (const n of this.postOrder(roots)) {
+      const sg = segs.get(n), P = sg.pieces;
+      let num = zeros(nt), den = zeros(nt), cs = null;
+      addKids(P[0].kids, num, den); startIn(n, num, den);
+      for (let p = 0; p < P.length; p++) {
+        if (p > 0) {
+          const pc = shift(cs, t, P[p - 1].T), pq = shift(den, t, P[p - 1].T);
+          num = zeros(nt); den = pq;
+          for (let k = 0; k < nt; k++) num[k] = pq[k] * pc[k];
+          addKids(P[p].kids, num, den);
+        }
+        cs = zeros(nt);
+        for (let k = 0; k < nt; k++) cs[k] = den[k] > 1e-9 ? num[k] / den[k] : 0;
+        rows.set(P[p].key, cs);
+      }
+      const last = P[P.length - 1];
+      let ec = shift(cs, t, last.T), eq = shift(den, t, last.T);
+      if (sg.kidsEnd.length) {
+        const nm = zeros(nt); for (let k = 0; k < nt; k++) nm[k] = eq[k] * ec[k];
+        addKids(sg.kidsEnd, nm, eq);
+        ec = nm.map((v, k) => eq[k] > 1e-9 ? v / eq[k] : 0);
+      }
+      endC.set(n, ec); endQ.set(n, eq);
+    }
+    return endC;
+  }
+  _organOf() { return Object.fromEntries(Object.entries(this.TERR).map(([k, v]) => [k, v[0]])); }
 
   // ---------------- 静注（造影 CT / MRI） ----------------
   rowsIV(res, inj, injSite) {
     const t = res.t, C = res.curves, segs = this.segs, nt = t.length, rows = new Map();
     for (const n of segs.keys()) rows.set(n, zeros(nt));
     const [rc, rtot] = inj.profiles(t);
-    const organOf = Object.fromEntries(Object.entries(this.TERR).map(([k, v]) => [k, v[0]]));
+    const organOf = this._organOf(), cache = {};
     const terrCurve = terr => {
       const org = organOf[terr];
       if (org === 'lung') return C.lung_out;
-      return (org === 'upper_ext' || org === 'lower_ext' || org === 'kidney') ? C[org + '_c'] : C[org + '_v'];
+      const key = org === 'kidney' ? 'kidney_c' : org + '_v';
+      return cache[key] ||= shift(C[key], t, TISSUE_TRANSIT[org] || 0);
     };
-    for (const [n, sg] of segs) if (sg.kind === 'H') rows.set(n, Float64Array.from(C[sg.src]));
-    const endC = new Map(), endQ = new Map(), vex = this.meta.venous_extra || {};
-    for (const n of this.postOrder(this.collRoots)) {
-      const sg = segs.get(n), num = zeros(nt), den = zeros(nt);
-      for (const c of sg.children) if (segs.get(c).isColl) {
-        const ec = endC.get(c), eq = endQ.get(c);
-        for (let k = 0; k < nt; k++) { num[k] += eq[k] * ec[k]; den[k] += eq[k]; }
-      }
+    for (const [n, sg] of segs) if (sg.kind === 'H') rows.set(n, Float64Array.from(C[CHAMBER_CURVE[n]] || C[sg.src]));
+    const vex = this.meta.venous_extra || {};
+    this._collect(this.collRoots, t, rows, (n, num, den) => {
       for (const [terr, q] of this.drainQ.get(n) || []) {
         let cin = terrCurve(terr);
-        if (organOf[terr] === 'lung') cin = shift(cin, t, -this.timeToRoot(n));
+        if (organOf[terr] === 'lung') cin = shift(cin, t, -this.timeToRoot(n));   // 肺静脈: 左房の時刻に合わせる
         for (let k = 0; k < nt; k++) { num[k] += q * cin[k]; den[k] += q; }
       }
       if (vex[n]) { const [org, frac] = vex[n], q = frac * this.terrQ.lung, cv = C[org + '_v']; for (let k = 0; k < nt; k++) { num[k] += q * cv[k]; den[k] += q; } }
       if (n === injSite) for (let k = 0; k < nt; k++) { num[k] += inj.concentration * rc[k]; den[k] += rtot[k]; }
-      const cs = zeros(nt);
-      for (let k = 0; k < nt; k++) cs[k] = den[k] > 1e-9 ? num[k] / den[k] : 0;
-      rows.set(n, cs); endC.set(n, shift(cs, t, sg.T)); endQ.set(n, shift(den, t, sg.T));
-    }
+    });
     const spread = (root, src) => {
       const stack = [[root, 0]];
       while (stack.length) {
@@ -222,7 +370,7 @@ export class Network {
       }
     };
     for (const [root, src] of this.distRoots()) spread(root, C[src || 'arterial']);
-    if (this.portalRoot) { const vp = segs.get(this.portalRoot); for (const c of this.pob()) rows.set(c, shift(rows.get(this.portalRoot), t, segs.get(c).s_j / vp.vel)); }
+    if (this.portalRoot) { const vp = segs.get(this.portalRoot); for (const c of this.pob()) rows.set(c, shift(rows.get(this.portalRoot), t, this.timeFrom(vp, 0) - this.timeFrom(vp, segs.get(c).s_j))); }
     const tissue = {};
     for (const [key, tp] of Object.entries(this.TISSUES)) tissue[key] = Float64Array.from(res.tissue[tp[1]]);
     return { rows, tissue, mask: new Map(), t };
@@ -237,12 +385,12 @@ export class Network {
     const qTip = this.flowAt(tip, tipS), cTip = zeros(nt);
     for (let k = 0; k < nt; k++) cTip[k] = inj.concentration * rc[k] / (rc[k] + qTip);
     const addTo = (n, arr) => { const r = rows.get(n); for (let k = 0; k < nt; k++) r[k] += arr[k]; };
-    const spread = (n0, s00, src, d00) => {
+    const spread = (n0, s00, src, d00, skip = null) => {
       const stack = [[n0, s00, d00]];
       while (stack.length) {
         const [n, s0, d0] = stack.pop(), sg = segs.get(n);
         addTo(n, shift(src, t, d0 - s0 / sg.vel));
-        for (const c of sg.children) { const cs = segs.get(c); if (cs.isDist && cs.s_j >= s0 - 1e-6) stack.push([c, 0, d0 + (cs.s_j - s0) / sg.vel]); }
+        for (const c of sg.children) { const cs = segs.get(c); if (cs.isDist && c !== skip && cs.s_j >= s0 - 1e-6) stack.push([c, 0, d0 + (cs.s_j - s0) / sg.vel]); }
       }
     };
     spread(tip, tipS, cTip, 0); mask.set(tip, tipS / st.vel);
@@ -251,7 +399,7 @@ export class Network {
     if (exMax > 0 && st.parent && segs.get(st.parent).isDist) {
       const par = segs.get(st.parent), qDown = Math.max(this.flowAt(par.name, st.s_j) - st.flow, 1e-3);
       const cRef = excess.map(e => inj.concentration * e / (e + qDown));
-      spread(par.name, st.s_j, cRef, tipS / st.vel); mask.set(tip, -1e3);
+      spread(par.name, st.s_j, cRef, tipS / st.vel, tip); mask.set(tip, -1e3);   // 逆流分は先端の血管自身には足さない
       info.reflux = true; info.reflux_ratio = exMax / Math.max(...rc, 1e-6);
     }
     const hct = pkm.p.hematocrit, terrIn = {};
@@ -276,39 +424,33 @@ export class Network {
         }
         o[k] = cv; tm[k] = fb * (0.4 * cc + 0.6 * cv) + fe * cE;
       }
-      out[terr] = o; tissueC[terr] = tm;
+      out[terr] = shift(o, t, TISSUE_TRANSIT[org] || 0); tissueC[terr] = tm;
     };
     for (const [terr, cin] of Object.entries(terrIn)) if (terr !== 'liver') organ(terr, cin);
-    const endC = new Map(), vex = this.meta.venous_extra || {};
-    const collect = roots => {
-      for (const n of this.postOrder(roots)) {
-        const sg = segs.get(n), num = zeros(nt); let den = 0;
-        for (const c of sg.children) if (segs.get(c).isColl) { const ec = endC.get(c), f = segs.get(c).flow; if (ec) for (let k = 0; k < nt; k++) num[k] += f * ec[k]; den += f; }
-        for (const [terr, q] of this.drainQ.get(n) || []) { if (out[terr]) for (let k = 0; k < nt; k++) num[k] += q * out[terr][k]; den += q; }
-        if (vex[n]) den += vex[n][1] * this.terrQ.lung;
-        const r = den > 0 ? num.map(v => v / den) : num;
-        rows.set(n, r); endC.set(n, shift(r, t, sg.T));
-      }
+    const vex = this.meta.venous_extra || {};
+    const startIn = (n, num, den) => {
+      for (const [terr, q] of this.drainQ.get(n) || []) { if (out[terr]) for (let k = 0; k < nt; k++) num[k] += q * out[terr][k]; for (let k = 0; k < nt; k++) den[k] += q; }
+      if (vex[n]) { const q = vex[n][1] * this.terrQ.lung; for (let k = 0; k < nt; k++) den[k] += q; }
     };
     let portalIn = zeros(nt), qPortal = 0;
     if (this.portalRoot) {
-      collect([this.portalRoot]);
+      const endP = this._collect([this.portalRoot], t, rows, startIn);
       const vp = segs.get(this.portalRoot);
       for (const c of this.pob()) {
-        rows.set(c, shift(rows.get(this.portalRoot), t, segs.get(c).s_j / vp.vel));
+        rows.set(c, shift(rows.get(this.portalRoot), t, this.timeFrom(vp, 0) - this.timeFrom(vp, segs.get(c).s_j)));
         const e = shift(rows.get(c), t, segs.get(c).T), f = segs.get(c).flow;
         for (let k = 0; k < nt; k++) portalIn[k] += f * e[k];
         qPortal += f;
       }
-      if (!this.pob().length) { const e = endC.get(this.portalRoot); portalIn = e.map(v => v * vp.flow); qPortal = vp.flow; }
+      if (!this.pob().length) { const e = endP.get(this.portalRoot); portalIn = e.map(v => v * vp.flow); qPortal = vp.flow; }
     }
     const qHa = this.terrQ.liver, cinL = zeros(nt), hin = terrIn.liver;
     for (let k = 0; k < nt; k++) cinL[k] = ((hin ? hin[k] : 0) * qHa + portalIn[k]) / (qHa + qPortal);
     if (cinL.some(v => v !== 0)) organ('liver', cinL, qHa + qPortal);
     const sysRoots = [...segs.values()].filter(s => (s.kind === 'V' || s.kind === 'PV') && s.parent && segs.get(s.parent).kind === 'H').map(s => s.name);
-    collect(sysRoots);
+    const endS = this._collect(sysRoots, t, rows, startIn);
     const ra = zeros(nt);
-    for (const n of sysRoots) if (segs.get(n).kind === 'V') { const e = endC.get(n), f = segs.get(n).flow; for (let k = 0; k < nt; k++) ra[k] += f * e[k] / this.terrQ.lung; }
+    for (const n of sysRoots) if (segs.get(n).kind === 'V') { const e = endS.get(n), f = segs.get(n).flow; for (let k = 0; k < nt; k++) ra[k] += f * e[k] / this.terrQ.lung; }
     rows.set('heart_ra', ra); rows.set('heart_rv', shift(ra, t, 1.0));
     for (const [root] of this.distRoots()) {
       if (segs.get(root).kind !== 'PA') continue;
@@ -328,18 +470,18 @@ export class Network {
     return { rows, tissue, mask, t, info };
   }
 
-  // ---------------- 表示値（ΔHU / MRI 相対信号 / mg/mL）と LUT 用の配列 ----------------
+  // ---------------- 表示値と LUT ----------------
   toRows(t, out, modality, kvp = 120, mri = null) {
-    // LUT（幅 = 時刻数, 高さ = 行数, RGBA float）へ直接書く: R=表示値 G=ボーラス前縁 B=先端マスク A=造影前の値
+    // LUT（幅 = 時刻数, 高さ = 行数, RGBA float）: R=表示値 G=ボーラス前縁 B=先端マスク A=造影前の値
     const names = this.rowNames, nr = names.length, nt = t.length, dt = t[1] - t[0];
     const lut = new Float32Array(nr * nt * 4), base = new Float64Array(nr), mask = new Float64Array(nr).fill(-1e3);
-    const gmax = new Float64Array(nr), d = new Float64Array(nt);
+    const gmax = new Float64Array(nr), d = new Float64Array(nt), empty = zeros(nt);
     let k_hu = 1, xf = 1, b0, r1, tr, fa, t1b, sRef;
     if (modality === 'CT') { k_hu = HU_PER_MGI[kvp] ?? 25; xf = 1 / k_hu; }
     else if (modality === 'MRI') { ({ field: b0, r1, tr, flip: fa } = mri); t1b = BLOOD_T1[b0]; sRef = mriSignal(0, t1b, r1, tr, fa)[1]; xf = 0; }
     for (let i = 0; i < nr; i++) {
       const n = names[i], isT = n.startsWith('tissue:');
-      const c = isT ? out.tissue[n.slice(7)] : out.rows.get(n);
+      const c = (isT ? out.tissue[n.slice(7)] : out.rows.get(n)) || empty;
       if (!isT && out.mask.has(n)) mask[i] = out.mask.get(n);
       if (modality === 'CT') {
         for (let k = 0; k < nt; k++) d[k] = c[k] * k_hu;
@@ -361,44 +503,15 @@ export class Network {
     const sorted = Array.from(gmax).sort((a, b) => a - b), pos = 0.9 * (nr - 1), lo = Math.floor(pos);
     const ref = Math.max(sorted[lo] + (sorted[Math.min(lo + 1, nr - 1)] - sorted[lo]) * (pos - lo), 1e-9);
     for (let j = 1; j < lut.length; j += 4) { const v = lut[j] / ref; lut[j] = v < 0 ? 0 : v > 1 ? 1 : v; }
-    const value = (i, k) => lut[(i * nt + k) * 4];
     const row = i => { const a = new Float64Array(nt); for (let k = 0; k < nt; k++) a[k] = lut[(i * nt + k) * 4]; return a; };
     const front = i => { const a = new Float64Array(nt); for (let k = 0; k < nt; k++) a[k] = lut[(i * nt + k) * 4 + 1]; return a; };
-    return { t, names, nt, nr, lut, mask, base, xrayFactor: xf, value, row, front };
+    return { t, names, nt, nr, lut, mask, base, xrayFactor: xf, row, front };
   }
 
   // ---------------- カテーテル ----------------
   catheterTargets() { return [...this.segs.values()].filter(s => s.kind === 'A').map(s => s.name); }
   catheterMenu(minR = 0.0011) { return [...this.segs.values()].filter(s => s.kind === 'A' && mean(s.r) >= minR).map(s => s.name); }
-  nearestArteryToRay(o, d, maxDist = 0.02) {
-    // 視線（原点 o, 方向 d 単位ベクトル）に最も近い動脈中心線上の点
-    let best = null, bd = maxDist;
-    for (const sg of this.segs.values()) {
-      if (sg.kind !== 'A') continue;
-      const x = sg.xyz;
-      for (let i = 0; i < sg.s.length; i++) {
-        const px = x[3 * i] - o[0], py = x[3 * i + 1] - o[1], pz = x[3 * i + 2] - o[2];
-        const tt = px * d[0] + py * d[1] + pz * d[2]; if (tt < 0) continue;
-        const dist = Math.hypot(px - tt * d[0], py - tt * d[1], pz - tt * d[2]) - sg.r[i] * 0.5;
-        if (dist < bd || (best && Math.abs(dist - bd) < 1e-4 && tt < best.t)) { bd = dist; best = { name: sg.name, s: sg.s[i], t: tt }; }
-      }
-    }
-    return best;
-  }
-  nearestVesselToRay(o, d, maxDist = 0.02) {
-    let best = null, bd = maxDist;
-    for (const sg of this.segs.values()) {
-      if (sg.hidden) continue;
-      const x = sg.xyz;
-      for (let i = 0; i < sg.s.length; i++) {
-        const px = x[3 * i] - o[0], py = x[3 * i + 1] - o[1], pz = x[3 * i + 2] - o[2];
-        const tt = px * d[0] + py * d[1] + pz * d[2]; if (tt < 0) continue;
-        const dist = Math.hypot(px - tt * d[0], py - tt * d[1], pz - tt * d[2]) - sg.r[i];
-        if (dist < bd) { bd = dist; best = { name: sg.name, s: sg.s[i] }; }
-      }
-    }
-    return best;
-  }
+  pickableArtery(sg) { return sg.kind === 'A' && mean(sg.r) >= 0.0006; }
   _ancestors(n) {
     const out = [n];
     while (this.segs.get(out[out.length - 1]).parent && this.segs.get(this.segs.get(out[out.length - 1]).parent).isDist) out.push(this.segs.get(out[out.length - 1]).parent);

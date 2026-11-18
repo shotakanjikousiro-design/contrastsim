@@ -51,8 +51,7 @@ function compute(P) {
     info = { iodine_g: P.conc * P.volume / 1000, mgi_kg: P.conc * P.volume / pt.weight_kg, idr: P.conc * P.rate / 1000,
              gd_mmol: conc * P.volume, gd_mmol_kg: conc * P.volume / pt.weight_kg, dur: inj.duration };
   }
-  const vel = new Float32Array(net.segs.size);
-  let i = 0; for (const sg of net.segs.values()) vel[i++] = sg.vel;
+  const vel = net.rowVel();
   return { lut: rows.lut, nt: rows.nt, nr: rows.nr, dt, tMax, xrayFactor: rows.xrayFactor, vel, info,
            patient: { co: co * 0.06, bv: pt.bloodVolume() / 1000, bsa: pt.bsa() } };
 }
