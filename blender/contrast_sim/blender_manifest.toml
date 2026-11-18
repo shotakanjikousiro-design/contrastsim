@@ -1,0 +1,21 @@
+schema_version = "1.0.0"
+
+id = "contrast_sim"
+version = "0.2.0"
+name = "Contrast & Catheter Simulator"
+tagline = "Contrast-enhanced CT/MRI and catheter angiography simulator for education"
+maintainer = "TBD"
+type = "add-on"
+tags = ["3D View", "Animation"]
+
+blender_version_min = "5.2.0"
+
+license = ["SPDX:GPL-3.0-or-later"]
+copyright = [
+  "2026 Contrast & Catheter Simulator authors (code, GPL-3.0-or-later)",
+  "Z-Anatomy (vessel curves, CC BY-SA 4.0)",
+  "BodyParts3D, (c) DBCLS (skeleton and organs, CC BY-SA 2.1 JP)",
+]
+
+[permissions]
+files = "Import bone models and export time-density curves (CSV)"

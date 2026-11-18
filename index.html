@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>造影シミュレーター（CT・MRI・アンギオ）</title>
+<meta name="description" content="造影CT・造影MRI・血管造影の造影剤動態を3Dで学ぶ教育用シミュレーター">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Ccircle cx=%2216%22 cy=%2216%22 r=%2215%22 fill=%22%230b0d12%22/%3E%3Cpath d=%22M16 4v24M16 12l-7-5M16 12l7-5M16 20l-6 6M16 20l6 6%22 stroke=%22%23ffd940%22 stroke-width=%223%22 fill=%22none%22 stroke-linecap=%22round%22/%3E%3C/svg%3E">
+<link rel="stylesheet" href="css/style.css">
+<script type="importmap">
+{ "imports": { "three": "./vendor/three/build/three.module.js", "three/addons/": "./vendor/three/examples/jsm/" } }
+</script>
+</head>
+<body>
+<div id="app">
+  <main id="left">
+    <section id="stage">
+      <canvas id="view"></canvas>
+      <div id="fov-mask" hidden></div>
+      <div class="hud tl">
+        <div id="hud-time">t = 0.0 s</div>
+        <div id="hud-phase"></div>
+      </div>
+      <div class="hud tr" id="hud-pick"></div>
+      <div class="hud bl" id="hud-carm"></div>
+      <div id="clickmode" class="seg small" hidden>
+        <span>クリックで</span>
+        <button data-click="tip" class="on">カテ先を移動</button>
+        <button data-click="curve">曲線を表示</button>
+      </div>
+      <div id="player">
+        <button id="play" title="再生 / 一時停止（スペース）" aria-label="再生">❚❚</button>
+        <input id="time" type="range" min="0" max="300" step="0.1" value="0" aria-label="時刻">
+        <select id="speed" title="再生速度" aria-label="再生速度">
+          <option value="0.25">×0.25</option><option value="0.5">×0.5</option><option value="1">×1</option>
+          <option value="2">×2</option><option value="4" selected>×4</option><option value="8">×8</option>
+          <option value="16">×16</option><option value="32">×32</option>
+        </select>
+        <label class="chk"><input id="loop" type="checkbox" checked>ループ</label>
+      </div>
+      <div id="loading">
+        <div class="ld-title">造影シミュレーター</div>
+        <div class="ld-bar"><i id="ld-fill"></i></div>
+        <div id="ld-text">データを読み込み中…</div>
+      </div>
+    </section>
+    <section id="chartbox">
+      <div class="chart-head"><span id="chart-title">時間-濃度曲線</span><span id="chart-legend"></span></div>
+      <div class="chart-wrap"><canvas id="chart"></canvas><div id="chart-tip" hidden></div></div>
+    </section>
+  </main>
+
+  <aside id="panel">
+    <header>
+      <h1>造影シミュレーター</h1>
+      <p class="note">教育用の近似モデルです。診断・治療・撮影条件の決定には使わないでください。</p>
+      <div class="seg" id="modality">
+        <button data-mod="CT" class="on">造影CT</button>
+        <button data-mod="MRI">造影MRI</button>
+        <button data-mod="ANGIO">血管造影</button>
+      </div>
+    </header>
+
+    <details open>
+      <summary>表示</summary>
+      <div class="seg" id="display">
+        <button data-disp="COLOR" class="on">カラー</button>
+        <button data-disp="MONO">白黒（CT/MRI風）</button>
+        <button data-disp="XRAY">X線・DSA</button>
+      </div>
+      <div class="when" data-disp-only="MONO">
+        <div class="presets" id="win-presets"></div>
+        <div data-fields="winLevel,winWidth"></div>
+      </div>
+      <div class="when" data-disp-only="XRAY">
+        <label class="chk"><input type="checkbox" data-bool="subtract">DSA（骨・軟部をサブトラクション）</label>
+        <label class="chk"><input type="checkbox" data-bool="invert">白黒反転</label>
+        <div data-fields="dsaGain,mu"></div>
+      </div>
+      <div class="when" data-disp-only="COLOR">
+        <label class="chk"><input type="checkbox" data-bool="showParticles">流れの粒子（層流）</label>
+        <label class="chk"><input type="checkbox" data-bool="pulmByType">肺動脈も赤・肺静脈も水色（種類どおり）</label>
+        <div data-fields="wallOpacity,organOpacity"></div>
+        <label class="row color-row"><span>造影剤の色</span><input type="color" id="contrastColor" value="#ffd940"></label>
+      </div>
+      <div class="chips">
+        <label class="chk"><input type="checkbox" data-bool="showBones">骨</label>
+        <label class="chk"><input type="checkbox" data-bool="showOrgans">臓器</label>
+        <label class="chk"><input type="checkbox" data-bool="showSkin">体表</label>
+        <label class="chk"><input type="checkbox" data-bool="laminar">層流プロファイル</label>
+      </div>
+      <div data-fields="boneOpacity,mottle"></div>
+    </details>
+
+    <details open class="mod-only" data-mod-only="CT,MRI">
+      <summary>注入条件</summary>
+      <div class="mod-only" data-mod-only="CT">
+        <label class="row"><span>ヨード濃度</span>
+          <select id="conc"><option>240</option><option>270</option><option>300</option><option>320</option><option selected>350</option><option>370</option></select><em>mgI/mL</em></label>
+      </div>
+      <div class="mod-only" data-mod-only="MRI">
+        <label class="row"><span>造影剤</span><select id="agent"></select></label>
+        <label class="row"><span>静磁場</span><select id="field"><option value="1.5">1.5 T</option><option value="3" selected>3 T</option></select></label>
+      </div>
+      <div data-fields="rate,volume,duration"></div>
+      <div class="lock">連動して変えるもの:
+        <label><input type="radio" name="lock" value="duration" checked>注入時間</label>
+        <label><input type="radio" name="lock" value="volume">注入量</label>
+      </div>
+      <div class="dose">
+        <div class="mod-only" data-mod-only="CT"><div data-fields="doseMgI,doseDur"></div></div>
+        <div class="mod-only" data-mod-only="MRI"><div data-fields="doseMmol,doseDur"></div></div>
+        <button id="apply-dose" class="btn">体重から 注入量・速度 を計算</button>
+      </div>
+      <label class="chk"><input type="checkbox" data-bool="flush">生理食塩水で後押し</label>
+      <div data-fields="flushVol"></div>
+      <label class="row"><span>注入する腕</span><select id="side"><option value="R">右肘静脈</option><option value="L">左肘静脈</option></select></label>
+      <div class="mod-only" data-mod-only="CT">
+        <label class="row"><span>管電圧</span><select id="kvp"><option value="80">80 kV</option><option value="100">100 kV</option><option value="120" selected>120 kV</option><option value="140">140 kV</option></select></label>
+      </div>
+      <div class="mod-only" data-mod-only="MRI"><div data-fields="tr,flip"></div></div>
+      <div class="info" id="inj-info"></div>
+    </details>
+
+    <details open class="mod-only" data-mod-only="ANGIO">
+      <summary>カテーテル・注入</summary>
+      <label class="row"><span>先端の血管</span><select id="target"></select></label>
+      <div data-fields="cathPos"></div>
+      <label class="row"><span>穿刺部位</span><select id="access">
+        <option value="FEMORAL_R">右大腿動脈</option><option value="FEMORAL_L">左大腿動脈</option>
+        <option value="RADIAL_R">右橈骨動脈</option><option value="RADIAL_L">左橈骨動脈</option></select></label>
+      <div data-fields="fr,aConc,aRate,aVolume,aTmax"></div>
+      <label class="chk"><input type="checkbox" data-bool="autoPreset">血管ごとの標準的な注入条件を自動で入れる</label>
+      <div class="info" id="cath-info"></div>
+    </details>
+
+    <details>
+      <summary>患者</summary>
+      <div data-fields="weight,height,ci,egfr,hct"></div>
+      <label class="row"><span>性別</span><select id="sex"><option value="M">男性</option><option value="F">女性</option></select></label>
+      <div class="info" id="pt-info"></div>
+    </details>
+
+    <details>
+      <summary>視点・Cアーム</summary>
+      <div class="presets" id="view-presets">
+        <button data-view="0,0">正面</button><button data-view="30,0">LAO 30°</button><button data-view="-30,0">RAO 30°</button>
+        <button data-view="90,0">左側面</button><button data-view="0,25">CRA 25°</button><button data-view="0,-25">CAU 25°</button>
+        <button data-view="180,0">背面</button>
+      </div>
+      <div data-fields="lao,cra"></div>
+      <div class="presets">
+        <button id="v-tip">カテ先を中心に</button><button id="v-torso">胸腹部</button><button id="v-body">全身</button><button id="v-head">頭頸部</button>
+      </div>
+      <p class="hint">ドラッグ: 回転 ／ 右ドラッグ・2本指: 平行移動 ／ ホイール・ピンチ: 拡大</p>
+    </details>
+
+    <details open>
+      <summary>計測（ピーク）</summary>
+      <table id="peaks"><thead><tr><th>部位</th><th>現在</th><th>ピーク</th><th>時刻</th></tr></thead><tbody></tbody></table>
+      <div class="info" id="extra-info"></div>
+    </details>
+
+    <details>
+      <summary>このアプリについて</summary>
+      <div class="about">
+        <p>肘静脈からの注入（CT・MRI）は全身の生理学的コンパートメントモデル、血管内の到達と混合は 1,800 本以上の血管の 1 次元ネットワーク、カテーテルからの選択的注入は先端の血流との混合と逆流で計算しています。値は教育用の近似です。</p>
+        <p><a href="https://github.com/shotakanjikousiro-design/contrastsim" target="_blank" rel="noopener">ソースコード（GitHub）</a> ／ <a href="blender/contrast_sim-0.2.0.zip">Blender 版アドオンをダウンロード</a></p>
+        <p class="credits">骨格・臓器: BodyParts3D, © The Database Center for Life Science（CC BY-SA 2.1 JP）を改変。<br>
+        血管・心腔: Z-Anatomy（CC BY-SA 4.0）を改変（中心線と半径の抽出、骨格への位置合わせ、接続と流れの向きの付与）。<br>
+        3D 表示: three.js（MIT）。プログラム: GPL-3.0-or-later。詳しくは <a href="data/LICENSE-ASSETS.md">LICENSE-ASSETS</a>。</p>
+      </div>
+    </details>
+  </aside>
+</div>
+<script type="module" src="src/app.js"></script>
+</body>
+</html>
