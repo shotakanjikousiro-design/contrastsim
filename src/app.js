@@ -11,7 +11,7 @@ const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAl
 // key: [ラベル, 最小, 最大, 刻み, 単位, 種類]  種類: sim=再計算 / disp=表示のみ / cath=カテーテル / view=視点 / none
 const FIELDS = {
   winLevel: ['WL（中心）', -200, 600, 1, '', 'disp'], winWidth: ['WW（幅）', 1, 2000, 1, '', 'disp'],
-  mu: ['ヨード減弱係数', 1, 40, 0.5, 'cm²/g', 'disp'], dsaGain: ['DSA の強調', 1, 8, 0.5, '倍', 'disp'],
+  mu: ['ヨード減弱係数', 1, 40, 0.5, 'cm²/g', 'disp'], dsaGain: ['DSA の強調', 1, 8, 0.5, '倍', 'disp'], faint: ['淡い造影の強調', 0, 1, 0.05, '', 'disp'], roadmapLevel: ['ロードマップの濃さ', 0, 1, 0.05, '', 'disp'],
   wallOpacity: ['血管壁の濃さ', 0, 1, 0.01, '', 'disp'], organOpacity: ['臓器の濃さ', 0, 1, 0.01, '', 'disp'],
   boneOpacity: ['骨の濃さ', 0, 1, 0.01, '', 'disp'], heartOpacity: ['心臓の濃さ', 0, 1, 0.01, '', 'disp'], mottle: ['前縁の乱れ', 0, 1.5, 0.05, '', 'disp'],
   rate: ['注入速度', 0.1, 10, 0.1, 'mL/s', 'sim'], volume: ['注入量', 1, 200, 0.5, 'mL', 'sim'],
@@ -39,7 +39,7 @@ const S = {
   flush: true, flushVol: 30, tr: 4, flip: 15, lock: 'duration',
   inj: { CT: { rate: 3.5, volume: 100, duration: 100 / 3.5 }, MRI: { rate: 2, volume: 6.5, duration: 3.25 } },
   win: { CT: [150, 600], MRI: [5, 10] }, doseDurM: { CT: 30, MRI: 4 },
-  mu: 15, dsaGain: 3, subtract: true, invert: false, showParticles: true, pulmByType: false, wallOpacity: 0.6, organOpacity: 0.22,
+  mu: 15, dsaGain: 3, faint: 0.5, roadmapLevel: 0.3, showChart: true, subtract: true, invert: false, showParticles: true, pulmByType: false, wallOpacity: 0.6, organOpacity: 0.22,
   boneOpacity: 0.35, heartOpacity: 0.5, roadmap: true, showLabels: true, chartSet: 'main',
   kindVis: { A: true, V: true, PA: true, PV: true, PO: true }, mottle: 0.6, laminar: true, showBones: true, showOrgans: true, showSkin: false, contrast: [1, 0.85, 0.25],
   tip: null, cathPos: 0.3, access: 'FEMORAL_R', fr: 4, aConc: 300, aRate: 5, aVolume: 25, aTmax: 20, autoPreset: true,
@@ -250,7 +250,7 @@ function showTime() {
 function applyDisplay() {
   const m = S.modality, [wl, ww] = S.win[m === 'MRI' ? 'MRI' : 'CT'];
   viewer.setDisplay({
-    winLow: wl - ww / 2, winWidth: ww, ref: REF[m], tissueGain: TISSUE_GAIN[m], mu: S.mu * (S.subtract ? S.dsaGain : 1), laminar: S.laminar, mottle: S.mottle,
+    winLow: wl - ww / 2, winWidth: ww, ref: REF[m], tissueGain: TISSUE_GAIN[m], mu: S.mu, xrayGain: S.subtract ? S.dsaGain : 1, xrayGamma: 1 - 0.7 * S.faint, roadmapLevel: S.roadmapLevel, laminar: S.laminar, mottle: S.mottle,
     subtract: S.subtract, invert: S.invert, contrast: S.contrast, wallOpacity: S.wallOpacity, pulmByType: S.pulmByType,
     boneOpacity: S.boneOpacity, organOpacity: S.organOpacity, showBones: S.showBones, showOrgans: S.showOrgans,
     showSkin: S.showSkin || (S.display === 'XRAY' && !S.subtract), showParticles: S.showParticles,
@@ -472,6 +472,15 @@ function buildUI() {
   $$('#clickmode button').forEach(b => b.addEventListener('click', () => {
     S.clickMode = b.dataset.click; $$('#clickmode button').forEach(x => x.classList.toggle('on', x === b));
   }));
+  // グラフの表示・非表示（3D 画面を広く使う）
+  const setChart = on => {
+    S.showChart = on; $('#chartbox').hidden = !on;
+    $('#chart-toggle').classList.toggle('on', on); $('#chart-toggle').title = on ? 'グラフを隠す' : 'グラフを表示';
+    viewer.resize(); if (on) chart.draw();
+  };
+  $('#chart-toggle').onclick = () => setChart(!S.showChart);
+  $('#chart-hide').onclick = () => setChart(false);
+  new ResizeObserver(() => viewer.resize()).observe($('#view'));
   // 再生
   $('#play').onclick = () => setPlaying(!playing);
   $('#time').addEventListener('input', e => { simT = +e.target.value; showTime(); });
@@ -526,12 +535,12 @@ function buildUI() {
   cv.addEventListener('pointerdown', e => {
     down = [e.clientX, e.clientY, performance.now(), e.button];
     if (e.button === 0 && nearTip(e)) {
-      drag = true; viewer.controls.enabled = false; cv.setPointerCapture(e.pointerId); cv.className = 'grabbing';
+      drag = true; viewer.controls.enabled = false; cv.setPointerCapture(e.pointerId); cv.className = 'grabbing'; viewer.setRoadmapBoost(true);
     }
   });
   const endDrag = e => {
     if (!drag) return false;
-    drag = false; viewer.controls.enabled = true; cv.className = ''; tip.hidden = true;
+    drag = false; viewer.controls.enabled = true; cv.className = ''; tip.hidden = true; viewer.setRoadmapBoost(false);
     try { cv.releasePointerCapture(e.pointerId); } catch (_) {}
     viewer.setHover(-1);
     if (S.autoPreset) { const p = presetFor(S.tip); if (p) { S.aRate = p[0]; S.aVolume = p[1]; refresh('aRate'); refresh('aVolume'); compute(); } }

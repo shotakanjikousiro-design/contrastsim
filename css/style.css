@@ -131,3 +131,8 @@ input[type=checkbox], input[type=radio] { accent-color: var(--ctl); }
 .chart-head .seg.small { margin: 0; display: inline-flex; }
 .chart-head .seg.small button { padding: 2px 8px; white-space: nowrap; }
 #view.grab { cursor: grab; } #view.grabbing { cursor: grabbing; } #view.pointer { cursor: pointer; }
+
+#player .tgl { background: var(--surface-2); color: var(--text-2); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; font: inherit; cursor: pointer; }
+#player .tgl.on { color: var(--text); box-shadow: inset 0 -2px 0 var(--ctl); }
+.chart-head .close { margin-left: auto; background: transparent; border: 0; color: var(--text-muted); font-size: 18px; line-height: 1; cursor: pointer; padding: 0 4px; }
+.chart-head .close:hover { color: var(--text); }

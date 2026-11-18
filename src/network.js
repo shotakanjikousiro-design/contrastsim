@@ -18,6 +18,15 @@ const NAMED_MAX_R = {
   'Right renal vein': 5.0, 'Left renal vein': 5.0, 'Superior mesenteric vein': 4.5, 'Splenic vein': 4.0,
 };
 const CHAMBER_CURVE = { heart_ra: 'ra', heart_rv: 'rv', heart_la: 'la', heart_lv: 'lv' };
+// 主な動脈の安静時血流（心拍出量に対する割合）。灌流領域の半径³ 分配だけだと左右差や太さの誤差で偏るので補正する
+export const ARTERY_FLOW_FRACTION = {
+  'Left coronary artery': 0.028, 'Right coronary artery#1': 0.012,
+  'Internal carotid artery.r': 0.05, 'Internal carotid artery.l': 0.05, 'External carotid artery.r': 0.022, 'External carotid artery.l': 0.022,
+  'Vertebral artery.r': 0.017, 'Vertebral artery.l': 0.03,          // 左は脳底動脈（後方循環）を含む
+  'Splenic artery#1': 0.06, 'Common hepatic artery': 0.06, 'Left gastric artery#1': 0.008, 'Inferior mesenteric artery': 0.025,
+};
+// 注入中に末梢が受け入れられる流量の増え方（注入速度の何割を余分に受け入れるか）。これを超えた分が逆流する
+export const DISTAL_COMPLIANCE = 0.5;
 
 function arclen(xyz) {
   const n = xyz.length / 3, s = new Float64Array(n);
@@ -91,6 +100,7 @@ export class Network {
     this.drainFb = this._drainFallback();
     this._geometryChanged();
     this._cleanRadii();
+    this._taperForks();
     this._buildPieces();
   }
   _drainFallback() {
@@ -152,6 +162,26 @@ export class Network {
         r[0] = Math.min(r[0], cap);
         const lim = r[0] * 1.05;
         for (let k = 1; k < nr; k++) r[k] = Math.min(r[k], lim, named);
+      }
+    }
+  }
+  // 分岐部の段差を減らす: 親の終わり（静脈は始まり）を、そこから出る太い子血管 × 1.26 まで 1.5 cm かけて細くする
+  _taperForks() {
+    const segs = this.segs;
+    for (const par of segs.values()) {
+      if (par.kind === 'H' || par.r.length < 3) continue;
+      const kids = par.children.map(c => segs.get(c)).filter(c => c.isColl === par.isColl && c.kind !== 'H' &&
+        (par.isColl ? c.s_j < 0.005 : c.s_j > par.L - 0.005));
+      if (kids.length < 2) continue;
+      const rk = Math.max(...kids.map(c => c.isColl ? c.r[c.r.length - 1] : c.r[0])), target = rk * 1.26;
+      const n = par.r.length, rEnd = par.isColl ? par.r[0] : par.r[n - 1];
+      if (rEnd <= target) continue;
+      const span = Math.min(0.015, par.L * 0.4);
+      for (let i = 0; i < n; i++) {
+        const d = par.isColl ? par.s[i] : par.L - par.s[i];     // 分岐点からの距離
+        if (d > span) continue;
+        const w = 1 - d / span;                                  // 分岐点で 1
+        par.r[i] = Math.min(par.r[i], par.r[i] * (1 - w) + target * w);
       }
     }
   }
@@ -234,6 +264,20 @@ export class Network {
       const w = lst.map(s => s.r[s.r.length - 1] ** 3), ws = w.reduce((a, b) => a + b, 0);
       lst.forEach((s, i) => this.feedQ.set(s.name, [terr, terrQ[terr] * w[i] / ws]));
     }
+    // 主な動脈の流量を生理的な値に合わせる（その血管より末梢の流入端の流量をまとめて拡大縮小）
+    const leak0 = this.meta.aortic_leak || {};
+    const distRoots0 = [...segs.values()].filter(s => s.isDist && (!s.parent || segs.get(s.parent).kind === 'H')).map(s => s.name);
+    const sumFlows = () => { for (const n of this.postOrder(distRoots0)) { const sg = segs.get(n); let q = (leak0[n] || 0) * co;
+      if (this.feedQ.has(n)) q += this.feedQ.get(n)[1]; for (const c of sg.children) if (segs.get(c).isDist) q += segs.get(c).flow; sg.flow = q; } };
+    sumFlows();
+    for (const [n, frac] of Object.entries(ARTERY_FLOW_FRACTION)) {
+      const sg = segs.get(n); if (!sg || sg.flow <= 0) continue;
+      const f = frac * co / sg.flow;
+      for (const m of this.postOrder([n])) if (this.feedQ.has(m)) this.feedQ.get(m)[1] *= f;
+    }
+    for (const k of Object.keys(terrQ)) if (k !== 'lung') terrQ[k] = 0;
+    for (const [, [terr, q]] of this.feedQ) if (terr !== 'lung') terrQ[terr] += q;
+    for (const k of Object.keys(terrQ)) if (k !== 'lung' && !(terrQ[k] > 0)) terrQ[k] = this.TERR[k][1] * co;
     const drain = {};
     for (const sg of segs.values()) for (const tr of sg.drains) (drain[tr] ||= []).push(sg);
     for (const [tr, sn] of Object.entries(this.drainFb)) (drain[tr] ||= []).push(segs.get(sn));
@@ -382,8 +426,9 @@ export class Network {
     for (const n of segs.keys()) rows.set(n, zeros(nt));
     const [rc] = inj.profiles(t), st = segs.get(tip);
     tipS = Math.min(st.L, Math.max(0, tipS));
-    const qTip = this.flowAt(tip, tipS), cTip = zeros(nt);
-    for (let k = 0; k < nt; k++) cTip[k] = inj.concentration * rc[k] / (rc[k] + qTip);
+    // 注入中は末梢が「血流 Q + 注入速度 R × β」まで受け入れる。R がそれを超えると超えた分が逆流する
+    const qTip = this.flowAt(tip, tipS), cTip = zeros(nt), B = DISTAL_COMPLIANCE;
+    for (let k = 0; k < nt; k++) cTip[k] = rc[k] > 0 ? inj.concentration * Math.min(1, rc[k] / (qTip + B * rc[k])) : 0;
     const addTo = (n, arr) => { const r = rows.get(n); for (let k = 0; k < nt; k++) r[k] += arr[k]; };
     const spread = (n0, s00, src, d00, skip = null) => {
       const stack = [[n0, s00, d00]];
@@ -395,11 +440,14 @@ export class Network {
     };
     spread(tip, tipS, cTip, 0); mask.set(tip, tipS / st.vel);
     const info = { q_tip: qTip, reflux: false };
-    const excess = rc.map(v => Math.max(v - qTip, 0)), exMax = Math.max(...excess);
+    const excess = rc.map(v => Math.max(v * (1 - B) - qTip, 0)), exMax = Math.max(...excess);
+    info.q_accept = qTip / (1 - B);                     // これを超える注入速度で逆流
     if (exMax > 0 && st.parent && segs.get(st.parent).isDist) {
-      const par = segs.get(st.parent), qDown = Math.max(this.flowAt(par.name, st.s_j) - st.flow, 1e-3);
+      // 逆流した造影剤は親血管の順行性の血流に押し戻され、分岐部の少し手前から下流（兄弟の枝・親の続き）へ流れる
+      const par = segs.get(st.parent), s0 = Math.max(0, st.s_j - 0.005);
+      const qDown = Math.max(this.flowAt(par.name, s0) - st.flow, 0.3);
       const cRef = excess.map(e => inj.concentration * e / (e + qDown));
-      spread(par.name, st.s_j, cRef, tipS / st.vel, tip); mask.set(tip, -1e3);   // 逆流分は先端の血管自身には足さない
+      spread(par.name, s0, cRef, tipS / st.vel, tip); mask.set(tip, -1e3);   // 逆流分は先端の血管自身には足さない
       info.reflux = true; info.reflux_ratio = exMax / Math.max(...rc, 1e-6);
     }
     const hct = pkm.p.hematocrit, terrIn = {};

@@ -16,6 +16,7 @@ uniform highp sampler2D uVel;
 uniform int uNt;
 uniform float uInvDt, uTime;
 uniform int uMode;                       // 0 カラー / 1 白黒(CT・MRI) / 2 X線
+uniform int uOD;                         // X 線: 1 = 光学濃度を浮動小数点バッファに足し込む
 uniform float uWinLow, uWinWidth, uRef, uXf, uMu, uLaminar, uMottle, uShade, uSub;
 uniform vec3 uContrast;
 uniform vec3 uKind[7];
@@ -50,7 +51,8 @@ vec4 shadeCol(float enh, float base, float facing, vec3 N, vec3 baseCol, float r
     float g = clamp((base + enh - uWinLow) / uWinWidth, 0.0, 1.0);
     return vec4(vec3(g * (1.0 - (1.0 - facing) * uShade) * monoOp), 1.0);
   }
-  return vec4(vec3(exp(-enh * uXf * uMu * rad * facing)), 1.0);
+  float A = enh * uXf * uMu * rad * facing;
+  return uOD == 1 ? vec4(A, 0.0, 0.0, 0.0) : vec4(vec3(exp(-A)), 1.0);
 }
 `;
 
@@ -85,9 +87,14 @@ void main() {
   bool hov = vSeg == uHoverSeg, sel = vSeg == uSelSeg;
   float rim = pow(1.0 - facing, 2.0);
   if (uMode == 2) {
-    if (uRoadmap > 0.5 && vKind == 0) c.rgb *= 1.0 - 0.10 * facing;           // ロードマップ: 動脈の位置を薄く
-    if (hov) c.rgb *= vec3(1.0, 0.55, 0.12);
-    else if (sel) c.rgb *= vec3(0.35, 0.75, 1.0);
+    if (uOD == 1) {             // G = ロードマップ用の動脈の厚み、B = ホバー、A = 選択（表示は合成のときに決める）
+      c.g = (uRoadmap > 0.0 && vKind == 0) ? 30.0 * vRad * facing : 0.0;
+      c.b = hov ? 1.0 : 0.0; c.a = sel ? 1.0 : 0.0;
+    } else {
+      if (vKind == 0) c.rgb *= 1.0 - 0.3 * uRoadmap * facing;
+      if (hov) c.rgb *= vec3(1.0, 0.55, 0.12);
+      else if (sel) c.rgb *= vec3(0.35, 0.75, 1.0);
+    }
   } else if (uMode == 1) {
     if (hov || sel) c.rgb = max(c.rgb, vec3(0.55 + 0.45 * rim));
   } else {
@@ -133,8 +140,8 @@ void main() {
     float g = clamp((uHU - uWinLow) / uWinWidth, 0.0, 1.0);
     gl_FragColor = vec4(vec3(g * (1.0 - (1.0 - facing) * uShade) * min(uOp * 1.6, 1.0) * uMonoOp), 1.0);
   } else {
-    float a = (uSub * uSubtractable > 0.5) ? 1.0 : exp(-uXAtt * facing);
-    gl_FragColor = vec4(vec3(a), 1.0);
+    float A = (uSub * uSubtractable > 0.5) ? 0.0 : uXAtt * facing;
+    gl_FragColor = uOD == 1 ? vec4(A, 0.0, 0.0, 0.0) : vec4(vec3(exp(-A)), 1.0);
   }
 }`;
 
@@ -160,6 +167,23 @@ void main() {
   vec2 c = gl_PointCoord * 2.0 - 1.0; float d = dot(c, c);
   if (d > 1.0) discard;
   gl_FragColor = vec4(vCol * vA * (1.0 - d), 1.0);
+}`;
+
+// X 線の合成: 光学濃度 → 灰色。淡い造影（静脈・実質）を見やすくするためガンマで持ち上げる
+const COMP_VS = /* glsl */`out vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
+const COMP_FS = /* glsl */`
+uniform sampler2D tOD; uniform float uGain, uGamma, uRM, uInvert, uBg;
+in vec2 vUv;
+void main() {
+  vec4 o = texture2D(tOD, vUv);
+  float g = uBg * exp(-pow(max(o.r * uGain, 0.0), uGamma));
+  g *= 1.0 - uRM * (1.0 - exp(-4.0 * o.g));                 // ロードマップ（造影の濃さとは別に、決まった薄さで）
+  if (uInvert > 0.5) g = 1.0 - g;
+  vec3 col = vec3(g);
+  float h = clamp(o.b, 0.0, 1.0), sl = clamp(o.a, 0.0, 1.0);
+  col = mix(col, vec3(1.0, 0.55, 0.1), 0.7 * h);
+  col = mix(col, vec3(0.3, 0.7, 1.0), 0.5 * sl * (1.0 - h));
+  gl_FragColor = vec4(col, 1.0);
 }`;
 
 // ---------------------------------------------------------------- 表示用の色
@@ -192,13 +216,25 @@ export class Viewer {
       uMu: { value: 1.5 }, uLaminar: { value: 1 }, uMottle: { value: 0.6 }, uShade: { value: 0.45 }, uSub: { value: 1 },
       uContrast: { value: new THREE.Color(1.0, 0.85, 0.25) },
       uKind: { value: [RED, CYAN, CYAN, RED, PORTAL, [0.45, 0.70, 0.90], [0.75, 0.15, 0.15]].map(c => new THREE.Vector3(...c)) },
-      uKindVis: { value: [1, 1, 1, 1, 1, 1, 1] },
+      uKindVis: { value: [1, 1, 1, 1, 1, 1, 1] }, uOD: { value: 0 },
     };
     this.tissueGain = 2.5;
     this._buildVessels();
     this._velTexture(new Float32Array(nr).fill(0.1));
     this._buildParticles();
     this.catheter = new THREE.Group(); this.scene.add(this.catheter);
+    // X 線用の浮動小数点バッファ（使えない環境では従来の乗算ブレンドで描く）
+    const ext = this.renderer.extensions;
+    this.odOK = ext.has('EXT_color_buffer_float') || ext.has('EXT_color_buffer_half_float');
+    this.xr = { gain: 3, gamma: 0.65, rm: 0.3, boost: false, invert: false, mu: 15 };
+    if (this.odOK) {
+      this.odRT = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, format: THREE.RGBAFormat, depthBuffer: false,
+        minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
+      this.compMat = new THREE.ShaderMaterial({ uniforms: { tOD: { value: this.odRT.texture }, uGain: { value: 3 }, uGamma: { value: 0.65 },
+        uRM: { value: 0.1 }, uInvert: { value: 0 }, uBg: { value: 0.9 } }, vertexShader: COMP_VS, fragmentShader: COMP_FS, depthTest: false, depthWrite: false });
+      this.compScene = new THREE.Scene(); this.compScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.compMat));
+      this.compCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    }
     this.resize();
     window.addEventListener('resize', () => this.resize());
   }
@@ -290,7 +326,7 @@ export class Viewer {
       }
       for (let i = 0; i < list.length - 1; i++) for (let j = 0; j < m; j++) {
         const a = v0 + i * m + j, b = v0 + i * m + (j + 1) % m, cc = a + m, d = b + m;
-        idx[k++] = a; idx[k++] = cc; idx[k++] = b; idx[k++] = b; idx[k++] = cc; idx[k++] = d;
+        idx[k++] = a; idx[k++] = b; idx[k++] = cc; idx[k++] = b; idx[k++] = d; idx[k++] = cc;     // 外側が表
       }
     }
     const g = new THREE.BufferGeometry();
@@ -305,6 +341,64 @@ export class Viewer {
     this.vessels = new THREE.Mesh(g, this.vesselMat); this.vessels.renderOrder = 1; this.vessels.frustumCulled = false;
     this.scene.add(this.vessels);
     this.C = C; this.visibleSegs = segs;
+    this._buildCaps(sides);
+  }
+
+  // 血管の端を半球で丸める（分岐部や曲がり目で管の切り口・すき間が見えないように）。X 線では厚みが二重になるので出さない
+  _buildCaps(sides) {
+    const C = this.C, rings = [0, 1, 2, 3].map(k => k * Math.PI / 8);
+    const items = [];
+    C.seg.forEach((s, si) => {
+      if (Math.max(...s.r) < 0.0006) return;
+      const n = C.cnt[si], off = C.off[si], P0 = s.pieces[0], P1 = s.pieces[s.pieces.length - 1];
+      // 動脈は始まり、静脈は終わり（流れの向き）が親との接続点
+      if (s.isColl) items.push([si, off, off + Math.min(1, n - 1), -1, P0.row, 0]);
+      else items.push([si, off + n - 1, off + Math.max(n - 2, 0), 1, P1.row, P1.b - P1.a]);
+    });
+    let nv = 0, ni = 0;
+    for (const it of items) { const m = sides(Math.max(...C.seg[it[0]].r)); nv += rings.length * m + 1; ni += (rings.length - 1) * m * 6 + m * 3; }
+    const pos = new Float32Array(3 * nv), nor = new Float32Array(3 * nv), aRow = new Float32Array(nv), aArc = new Float32Array(nv),
+      aRad = new Float32Array(nv), aKind = new Float32Array(nv), aSeg = new Float32Array(nv), idx = new Uint32Array(ni);
+    let v = 0, k = 0;
+    for (const [si, a, b, sgn, row, arc] of items) {
+      const s = C.seg[si], m = sides(Math.max(...s.r)), r = C.R[a], v0 = v;
+      let tx = C.P[3 * a] - C.P[3 * b], ty = C.P[3 * a + 1] - C.P[3 * b + 1], tz = C.P[3 * a + 2] - C.P[3 * b + 2];
+      const tl = Math.hypot(tx, ty, tz) || 1; tx /= tl; ty /= tl; tz /= tl;             // 外向き
+      const N = [C.Nn[3 * a], C.Nn[3 * a + 1], C.Nn[3 * a + 2]], B = [C.Bn[3 * a], C.Bn[3 * a + 1], C.Bn[3 * a + 2]];
+      const put = (px, py, pz, nx, ny, nz) => {
+        pos[3 * v] = px; pos[3 * v + 1] = py; pos[3 * v + 2] = pz; nor[3 * v] = nx; nor[3 * v + 1] = ny; nor[3 * v + 2] = nz;
+        aRow[v] = row; aArc[v] = arc; aRad[v] = r; aKind[v] = s.code; aSeg[v] = s.row; v++;
+      };
+      for (const ph of rings) {
+        const cr = Math.cos(ph), sr = Math.sin(ph);
+        for (let j = 0; j < m; j++) {
+          const th = 2 * Math.PI * j / m, cs = Math.cos(th), sn = Math.sin(th);
+          const rx = cs * N[0] + sn * B[0], ry = cs * N[1] + sn * B[1], rz = cs * N[2] + sn * B[2];
+          const nx = cr * rx + sr * tx, ny = cr * ry + sr * ty, nz = cr * rz + sr * tz;
+          put(C.P[3 * a] + r * nx, C.P[3 * a + 1] + r * ny, C.P[3 * a + 2] + r * nz, nx, ny, nz);
+        }
+      }
+      put(C.P[3 * a] + r * tx, C.P[3 * a + 1] + r * ty, C.P[3 * a + 2] + r * tz, tx, ty, tz);
+      const tip = v - 1;
+      for (let q = 0; q < rings.length - 1; q++) for (let j = 0; j < m; j++) {
+        const i0 = v0 + q * m + j, i1 = v0 + q * m + (j + 1) % m, i2 = i0 + m, i3 = i1 + m;
+        if (sgn > 0) { idx[k++] = i0; idx[k++] = i1; idx[k++] = i2; idx[k++] = i1; idx[k++] = i3; idx[k++] = i2; }
+        else { idx[k++] = i0; idx[k++] = i2; idx[k++] = i1; idx[k++] = i1; idx[k++] = i2; idx[k++] = i3; }
+      }
+      const last = v0 + (rings.length - 1) * m;
+      for (let j = 0; j < m; j++) {
+        const i0 = last + j, i1 = last + (j + 1) % m;
+        if (sgn > 0) { idx[k++] = i0; idx[k++] = i1; idx[k++] = tip; } else { idx[k++] = i0; idx[k++] = tip; idx[k++] = i1; }
+      }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+    g.setAttribute('aRow', new THREE.BufferAttribute(aRow, 1)); g.setAttribute('aArc', new THREE.BufferAttribute(aArc, 1));
+    g.setAttribute('aRad', new THREE.BufferAttribute(aRad, 1)); g.setAttribute('aKind', new THREE.BufferAttribute(aKind, 1));
+    g.setAttribute('aSeg', new THREE.BufferAttribute(aSeg, 1));
+    g.setIndex(new THREE.BufferAttribute(idx, 1));
+    this.caps = new THREE.Mesh(g, this.vesselMat); this.caps.renderOrder = 1; this.caps.frustumCulled = false;
+    this.scene.add(this.caps);
   }
 
   // ------------------------------------------------------------ 流れの粒子（放物線の層流プロファイル）
@@ -420,7 +514,8 @@ export class Viewer {
   }
   _updateLabels() {
     const w = this.canvas.clientWidth, h = this.canvas.clientHeight;
-    const near = this.camera.position.distanceTo(this.heartCenter || ISO) < 0.65;
+    const hc = this.heartCenter || ISO;     // 心臓を見ているとき（注視点が心臓の近く）だけ
+    const near = this.controls.target.distanceTo(hc) < 0.12 && this.camera.position.distanceTo(hc) < 0.8;
     for (const L of this.labels) {
       const on = this.showLabels && near && this.mode !== 2 && this.organs && this.organs.visible;
       const v = L.p.clone().project(this.camera);
@@ -442,36 +537,56 @@ export class Viewer {
         mt.blending = THREE.NormalBlending; mt.depthTest = true;
         mt.depthWrite = mt === this.vesselMat || mt === this.cathMat || mt === this.tipMat;
       } else {
+        const od = m === 2 && this.odOK;       // 光学濃度の足し込み（加算）か、従来の乗算か
         mt.blending = THREE.CustomBlending; mt.depthTest = false; mt.depthWrite = false;
         mt.blendEquation = m === 1 ? THREE.MaxEquation : THREE.AddEquation;
-        mt.blendSrc = m === 1 ? THREE.OneFactor : THREE.ZeroFactor;
-        mt.blendDst = m === 1 ? THREE.OneFactor : THREE.SrcColorFactor;
-        mt.blendEquationAlpha = THREE.AddEquation; mt.blendSrcAlpha = THREE.ZeroFactor; mt.blendDstAlpha = THREE.OneFactor;
+        mt.blendSrc = m === 1 || od ? THREE.OneFactor : THREE.ZeroFactor;
+        mt.blendDst = m === 1 || od ? THREE.OneFactor : THREE.SrcColorFactor;
+        mt.blendEquationAlpha = THREE.AddEquation; mt.blendSrcAlpha = od ? THREE.OneFactor : THREE.ZeroFactor; mt.blendDstAlpha = THREE.OneFactor;
       }
       mt.needsUpdate = true;
     }
     if (this.tipMat) this.tipMat.side = THREE.FrontSide;
+    this.U.uOD.value = m === 2 && this.odOK ? 1 : 0;
+    if (this.caps) this.caps.visible = m !== 2;
     this.particles.visible = m === 0 && this.showParticles;
+    this._xray();
     this._bg();
     this.dirty = true;
   }
   _bg() {
     const m = this.mode;
     this.renderer.setClearColor(m === 0 ? 0x0b0d12 : m === 1 ? 0x000000 : new THREE.Color(0.82, 0.82, 0.82));
-    this.canvas.style.filter = (m === 2 && this.invert) ? 'invert(1)' : '';
+    this.canvas.style.filter = (m === 2 && this.invert && !this.odOK) ? 'invert(1)' : '';
   }
+  // X 線の表示パラメータ（DSA の強調・淡い造影の強調・ロードマップ）
+  _xray() {
+    const x = this.xr, rm = x.boost ? Math.max(x.rm, 0.9) : x.rm;
+    if (this.odOK) {
+      this.U.uMu.value = x.mu * 0.1;
+      Object.assign(this.compMat.uniforms, {});
+      const cu = this.compMat.uniforms;
+      cu.uGain.value = x.gain; cu.uGamma.value = x.gamma; cu.uRM.value = rm * 0.35; cu.uInvert.value = x.invert ? 1 : 0;
+    } else this.U.uMu.value = x.mu * 0.1 * x.gain;
+    this.vesselMat.uniforms.uRoadmap.value = x.roadmapOn ? (this.odOK ? 1 : rm) : 0;
+    this.dirty = true;
+  }
+  setRoadmapBoost(on) { if (this.xr.boost !== on) { this.xr.boost = on; this._xray(); } }
   setDisplay(p) {
     const U = this.U;
     if (p.winLow !== undefined) U.uWinLow.value = p.winLow;
     if (p.winWidth !== undefined) U.uWinWidth.value = Math.max(p.winWidth, 1e-3);
     if (p.ref !== undefined) U.uRef.value = p.ref;
-    if (p.mu !== undefined) U.uMu.value = p.mu * 0.1;              // cm²/g × (g/mg) × (cm/m)
+    if (p.mu !== undefined) this.xr.mu = p.mu;                      // cm²/g（× 0.1 で g/mg・cm/m の換算）
+    if (p.xrayGain !== undefined) this.xr.gain = p.xrayGain;
+    if (p.xrayGamma !== undefined) this.xr.gamma = p.xrayGamma;
+    if (p.roadmapLevel !== undefined) this.xr.rm = p.roadmapLevel;
     if (p.laminar !== undefined) U.uLaminar.value = p.laminar ? 1 : 0;
     if (p.mottle !== undefined) U.uMottle.value = p.mottle;
     if (p.subtract !== undefined) U.uSub.value = p.subtract ? 1 : 0;
     if (p.contrast) U.uContrast.value.setRGB(...p.contrast);
     if (p.wallOpacity !== undefined) this.vesselMat.uniforms.uWallOp.value = p.wallOpacity;
-    if (p.roadmap !== undefined) this.vesselMat.uniforms.uRoadmap.value = p.roadmap ? 1 : 0;
+    if (p.roadmap !== undefined) this.xr.roadmapOn = p.roadmap;
     if (p.kindVis) { const kv = p.kindVis; U.uKindVis.value = [kv.A, kv.V, kv.PA, kv.PV, kv.PO, 1, 1].map(b => b ? 1 : 0); }
     if (p.pulmByType !== undefined) {
       const [pa, pv] = p.pulmByType ? [RED, CYAN] : [CYAN, RED];
@@ -488,7 +603,8 @@ export class Viewer {
     if (p.showParticles !== undefined) { this.showParticles = p.showParticles; this.particles.visible = this.mode === 0 && p.showParticles; }
     if (p.showLabels !== undefined) this.showLabels = p.showLabels;
     if (p.particleSize !== undefined) this.partMat.uniforms.uPSize.value = p.particleSize * 1e-3;
-    if (p.invert !== undefined) { this.invert = p.invert; this._bg(); }
+    if (p.invert !== undefined) { this.invert = p.invert; this.xr.invert = p.invert; this._bg(); }
+    this._xray();
     this.dirty = true;
   }
   setTime(t) { if (this.U.uTime.value !== t) { this.U.uTime.value = t; this.dirty = true; } }
@@ -504,7 +620,7 @@ export class Viewer {
       const mk = (col, hu, att) => new THREE.ShaderMaterial({ uniforms: Object.assign({ uColor: { value: new THREE.Color(...col) },
         uOp: { value: 1 }, uHU: { value: hu }, uXAtt: { value: att }, uSubtractable: { value: 0 }, uMonoOp: { value: 1 } }, this.U),
         vertexShader: TISSUE_VS, fragmentShader: SOLID_FS, transparent: true });
-      this.cathMat = mk([0.82, 0.86, 0.9], 300, 0.25); this.tipMat = mk([1.0, 0.85, 0.2], 1500, 1.2);
+      this.cathMat = mk([0.82, 0.86, 0.9], 300, 0.25); this.tipMat = mk([0.96, 0.97, 1.0], 1500, 0.45);
       this.setMode(this.modeName || 'COLOR');
     }
     const curve = new THREE.CatmullRomCurve3(path.map(p => new THREE.Vector3(...p)), false, 'centripetal');
@@ -571,6 +687,7 @@ export class Viewer {
     const w = this.canvas.clientWidth, h = this.canvas.clientHeight;
     if (!w || !h) return;
     this.renderer.setSize(w, h, false);
+    if (this.odRT) { const v = this.renderer.getDrawingBufferSize(new THREE.Vector2()); this.odRT.setSize(v.x, v.y); }
     this.camera.aspect = w / h; this.camera.updateProjectionMatrix();
     this.partMat.uniforms.uPxScale.value = h * this.renderer.getPixelRatio() / (2 * Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2));
     this.dirty = true;
@@ -579,7 +696,14 @@ export class Viewer {
     this.controls.update();
     if (this.dirty || force) {
       if (this.particles.visible) this._updateParticles(simTime);
-      this.renderer.render(this.scene, this.camera); this.dirty = false;
+      if (this.mode === 2 && this.odOK) {
+        const r = this.renderer;
+        r.setRenderTarget(this.odRT); r.setClearColor(0x000000, 0); r.clear();
+        r.render(this.scene, this.camera);
+        r.setRenderTarget(null); r.render(this.compScene, this.compCam);
+        this._bg();
+      } else this.renderer.render(this.scene, this.camera);
+      this.dirty = false;
       this._updateLabels();
       return true;
     }

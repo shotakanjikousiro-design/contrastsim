@@ -15,7 +15,7 @@ Blender 5.2 LTS 以降用アドオン（Extension 形式・旧来の Add-on 形�
 bl_info = {
     "name": "Contrast & Catheter Simulator",
     "author": "",
-    "version": (0, 2, 0),
+    "version": (0, 2, 1),
     "blender": (5, 2, 0),
     "location": "3D ビュー > サイドバー > 造影Sim",
     "description": "造影CT/MRI の造影剤動態とカテーテル造影の可視化（教育用）",
