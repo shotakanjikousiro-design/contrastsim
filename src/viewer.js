@@ -206,7 +206,11 @@ export class Viewer {
     this.controls.enableDamping = true; this.controls.dampingFactor = 0.12;
     this.controls.minDistance = 0.08; this.controls.maxDistance = 6;
     this.controls.zoomToCursor = true;
+    this.controls.rotateSpeed = 0.7; this.controls.panSpeed = 1.0; this.controls.zoomSpeed = 1.1;
+    this.controls.screenSpacePanning = true;
     this.controls.addEventListener('change', () => { this.dirty = true; this.onCamera && this.onCamera(); });
+    this.controls.addEventListener('start', () => { this.anim = null; this._pivot(true); });
+    this.controls.addEventListener('end', () => this._pivot(false));
     this.mode = 0; this.dirty = true; this.showParticles = true; this.labels = []; this.showLabels = true;
     const nr = net.rowNames.length;
     this.U = {
@@ -638,26 +642,98 @@ export class Viewer {
     return { x: rect.left + (v.x + 1) / 2 * rect.width, y: rect.top + (1 - v.y) / 2 * rect.height, behind: v.z > 1 };
   }
 
-  // ------------------------------------------------------------ C アーム（LAO/RAO・CRA/CAU）
-  setCarm(lao, cra, target = null, dist = null) {
-    const tg = target || this.controls.target, d = dist || this.camera.position.distanceTo(this.controls.target);
-    const a = THREE.MathUtils.degToRad(lao), b = THREE.MathUtils.degToRad(cra);
-    // 体の座標: +x = 患者の左, +y = 頭側, +z = 前。LAO = 検出器が患者の左前へ
-    const dir = new THREE.Vector3(Math.sin(a) * Math.cos(b), Math.sin(b), Math.cos(a) * Math.cos(b));
-    this.controls.target.copy(tg);
-    this.camera.position.copy(tg).addScaledVector(dir, d);
+  // ------------------------------------------------------------ カメラの移動（なめらかに動かす）
+  // 注視点 target とカメラ位置へ ms ミリ秒かけて移る。向きは球面座標で補間するので裏側へ回るときも中心を通らない
+  flyTo(target, position, ms = 450) {
+    const from = new THREE.Spherical().setFromVector3(this.camera.position.clone().sub(this.controls.target));
+    const to = new THREE.Spherical().setFromVector3(position.clone().sub(target));
+    let dth = to.theta - from.theta; dth = Math.atan2(Math.sin(dth), Math.cos(dth));
+    if (ms <= 0) { this.anim = null; this.controls.target.copy(target); this.camera.position.copy(position); this.camera.lookAt(target); this.controls.update(); this.dirty = true; return; }
+    this.anim = { t0: performance.now(), ms, fromT: this.controls.target.clone(), toT: target.clone(), from, to, dth };
+    this._pivot(true); this.dirty = true;
+  }
+  _stepAnim() {
+    const a = this.anim; if (!a) return false;
+    let f = Math.min(1, (performance.now() - a.t0) / a.ms); const e = f < 0.5 ? 2 * f * f : 1 - (-2 * f + 2) ** 2 / 2;   // ease-in-out
+    const sp = new THREE.Spherical(a.from.radius + (a.to.radius - a.from.radius) * e, a.from.phi + (a.to.phi - a.from.phi) * e, a.from.theta + a.dth * e);
+    sp.makeSafe();
+    this.controls.target.lerpVectors(a.fromT, a.toT, e);
+    this.camera.position.copy(this.controls.target).add(new THREE.Vector3().setFromSpherical(sp));
+    this.camera.lookAt(this.controls.target);
+    if (f >= 1) { this.anim = null; this._pivot(false); }
+    this.dirty = true; this.onCamera && this.onCamera();
+    return true;
+  }
+  // C アーム（LAO/RAO・CRA/CAU）。体の座標: +x = 患者の左, +y = 頭側, +z = 前。LAO = 検出器が患者の左前へ
+  carmPosition(lao, cra, target, dist) {
+    const a = THREE.MathUtils.degToRad(lao), b = THREE.MathUtils.degToRad(Math.max(-88, Math.min(88, cra)));
+    return target.clone().addScaledVector(new THREE.Vector3(Math.sin(a) * Math.cos(b), Math.sin(b), Math.cos(a) * Math.cos(b)), dist);
+  }
+  setCarm(lao, cra, target = null, dist = null, ms = 450) {
+    const tg = (target || this.controls.target).clone(), d = dist || this.camera.position.distanceTo(this.controls.target);
     this.camera.up.set(0, 1, 0);
-    this.camera.lookAt(tg); this.controls.update();
-    this.dirty = true;
+    this.flyTo(tg, this.carmPosition(lao, cra, tg, d), ms);
   }
   carmAngles() {
     const v = this.camera.position.clone().sub(this.controls.target).normalize();
     return [THREE.MathUtils.radToDeg(Math.atan2(v.x, v.z)), THREE.MathUtils.radToDeg(Math.asin(Math.max(-1, Math.min(1, v.y))))];
   }
-  focus(p, dist = null) {
+  focus(p, dist = null, ms = 450) {
+    const tg = p.clone ? p.clone() : new THREE.Vector3(...p);
     const off = this.camera.position.clone().sub(this.controls.target);
     if (dist) off.setLength(dist);
-    this.controls.target.copy(p); this.camera.position.copy(p).add(off); this.controls.update(); this.dirty = true;
+    this.flyTo(tg, tg.clone().add(off), ms);
+  }
+  // 画面のボタン・キーボード用: 回す（度）、拡大縮小（倍率）、平行移動（画面の高さに対する割合）
+  rotateBy(dLao, dCra) {
+    const [a, c] = this.carmAngles();
+    this.setCarm(a + dLao, Math.max(-85, Math.min(85, c + dCra)), null, null, 300);
+  }
+  zoomBy(f) {
+    const off = this.camera.position.clone().sub(this.controls.target);
+    off.setLength(Math.max(this.controls.minDistance, Math.min(this.controls.maxDistance, off.length() * f)));
+    this.flyTo(this.controls.target.clone(), this.controls.target.clone().add(off), 250);
+  }
+  panBy(fx, fy) {
+    const d = this.camera.position.distanceTo(this.controls.target), h = 2 * d * Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2);
+    const right = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 0), up = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 1);
+    const mv = right.multiplyScalar(fx * h).add(up.multiplyScalar(fy * h));
+    this.flyTo(this.controls.target.clone().add(mv), this.camera.position.clone().add(mv), 200);
+  }
+  // 左ドラッグ（1 本指）を「回す」か「動かす」か
+  setNavMode(mode) {
+    this.navMode = mode;
+    this.controls.mouseButtons.LEFT = mode === 'pan' ? THREE.MOUSE.PAN : THREE.MOUSE.ROTATE;
+    this.controls.touches.ONE = mode === 'pan' ? THREE.TOUCH.PAN : THREE.TOUCH.ROTATE;
+  }
+  // 画面上の点の 3D 位置（血管の中心線 → 骨・臓器の表面の順に探す）
+  pickPoint(clientX, clientY) {
+    const v = this.pick(clientX, clientY, null, 12);
+    const rect = this.canvas.getBoundingClientRect();
+    const ndc = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
+    const rc = new THREE.Raycaster(); rc.setFromCamera(ndc, this.camera);
+    const objs = [this.organs, this.bones, this.skin].filter(o => o && o.visible);
+    const hit = objs.length ? rc.intersectObjects(objs, true)[0] : null;
+    if (v) { const p = new THREE.Vector3(...v.point); if (!hit || p.distanceTo(this.camera.position) <= hit.distance + 0.01) return p; }
+    return hit ? hit.point.clone() : null;
+  }
+  // 回転中心の印とビューキューブ（HTML）
+  attachNav(cubeEl, pivotEl) { this.cubeEl = cubeEl; this.pivotEl = pivotEl; }
+  _pivot(on) {
+    if (!this.pivotEl) return;
+    clearTimeout(this._pivT);
+    if (on) this.pivotEl.classList.add('on'); else this._pivT = setTimeout(() => this.pivotEl.classList.remove('on'), 500);
+  }
+  _updateNav() {
+    if (this.cubeEl) {
+      const e = new THREE.Matrix4().makeRotationFromQuaternion(this.camera.quaternion.clone().invert()).elements;
+      // 体の座標（y が上）→ CSS（y が下）に合わせて y の行と列の符号を反転
+      this.cubeEl.style.transform = `translateZ(-40px) matrix3d(${e[0]},${-e[1]},${e[2]},0,${-e[4]},${e[5]},${-e[6]},0,${e[8]},${-e[9]},${e[10]},0,0,0,0,1)`;
+    }
+    if (this.pivotEl) {
+      const q = this.screenOf(this.controls.target), r = this.canvas.getBoundingClientRect();
+      this.pivotEl.style.transform = `translate(${(q.x - r.left).toFixed(1)}px, ${(q.y - r.top).toFixed(1)}px) translate(-50%, -50%)`;
+    }
   }
 
   // ------------------------------------------------------------ ピッキング（視線に最も近い血管中心線）
@@ -693,7 +769,7 @@ export class Viewer {
     this.dirty = true;
   }
   frame(simTime, force = false) {
-    this.controls.update();
+    if (!this._stepAnim()) this.controls.update();
     if (this.dirty || force) {
       if (this.particles.visible) this._updateParticles(simTime);
       if (this.mode === 2 && this.odOK) {
@@ -705,6 +781,7 @@ export class Viewer {
       } else this.renderer.render(this.scene, this.camera);
       this.dirty = false;
       this._updateLabels();
+      this._updateNav();
       return true;
     }
     return false;

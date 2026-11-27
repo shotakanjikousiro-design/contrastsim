@@ -18,6 +18,45 @@
       <canvas id="view"></canvas>
       <div id="fov-mask" hidden></div>
       <div id="labels"></div>
+      <div id="pivot" aria-hidden="true"></div>
+      <div id="navbox">
+        <div id="viewcube" title="面をクリックするとその方向から見ます">
+          <div class="cube" id="cube">
+            <div class="f" data-face="front">前</div><div class="f" data-face="back">後</div>
+            <div class="f" data-face="left">左</div><div class="f" data-face="right">右</div>
+            <div class="f" data-face="top">頭</div><div class="f" data-face="bottom">足</div>
+          </div>
+        </div>
+        <div class="faces" title="その方向から見る">
+          <button data-face="front">前</button><button data-face="back">後</button><button data-face="top">頭</button>
+          <button data-face="right">右</button><button data-face="left">左</button><button data-face="bottom">足</button>
+        </div>
+        <div class="dpad">
+          <button data-nav="up" title="視点を上へ 15°（↑）" aria-label="視点を上へ">▲</button>
+          <button data-nav="left" title="視点を左へ 15°（←）" aria-label="視点を左へ">◀</button>
+          <button data-nav="reset" title="最初の見え方に戻す（R）" aria-label="最初の見え方に戻す">⌂</button>
+          <button data-nav="right" title="視点を右へ 15°（→）" aria-label="視点を右へ">▶</button>
+          <button data-nav="down" title="視点を下へ 15°（↓）" aria-label="視点を下へ">▼</button>
+        </div>
+        <div class="zrow">
+          <button data-nav="zin" title="拡大（＋）" aria-label="拡大">＋</button>
+          <button data-nav="zout" title="縮小（−）" aria-label="縮小">−</button>
+        </div>
+        <button id="nav-mode" class="wide" title="オンにすると、ドラッグで回さずに平行移動します">✥ 移動</button>
+        <button id="nav-help" class="wide" title="操作の説明">？ 操作</button>
+      </div>
+      <div id="helpbox" hidden>
+        <b>3D 画面の動かし方</b>
+        <table>
+          <tr><th>回す</th><td>ドラッグ（1 本指）／ 右の ▲▼◀▶ ／ 矢印キー</td></tr>
+          <tr><th>平行移動</th><td>Shift＋ドラッグ・右ドラッグ・2 本指 ／ 「✥ 移動」をオンにしてドラッグ ／ Shift＋矢印キー</td></tr>
+          <tr><th>拡大・縮小</th><td>ホイール・ピンチ（マウスの位置に向かって拡大）／ ＋ − ボタン・キー</td></tr>
+          <tr><th>回す中心を決める</th><td>見たい所を <b>ダブルクリック</b>（ダブルタップ）</td></tr>
+          <tr><th>向きを合わせる</th><td>右上の「前・後・頭・右・左・足」ボタン（立方体は今の向きを表します。見えている面もクリックできます）</td></tr>
+          <tr><th>元に戻す</th><td>⌂ ボタン ／ R キー</td></tr>
+        </table>
+        <button id="help-close" class="btn">閉じる</button>
+      </div>
       <div id="hover-tip" hidden></div>
       <div class="hud tl">
         <div id="hud-time">t = 0.0 s</div>
@@ -174,7 +213,7 @@
       <div class="presets">
         <button id="v-tip">カテ先を中心に</button><button id="v-torso">胸腹部</button><button id="v-body">全身</button><button id="v-head">頭頸部</button><button id="v-heart">心臓</button>
       </div>
-      <p class="hint">ドラッグ: 回転 ／ 右ドラッグ・2本指: 平行移動 ／ ホイール・ピンチ: 拡大</p>
+      <p class="hint">ドラッグ: 回す ／ Shift＋ドラッグ・右ドラッグ・2本指: 平行移動 ／ ホイール・ピンチ: 拡大 ／ ダブルクリック: そこを中心に。3D 画面右上の立方体とボタンでも操作できます。</p>
     </details>
 
     <details open>

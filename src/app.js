@@ -83,7 +83,7 @@ async function boot() {
     buildUI();
     applyDisplay();
     window.__cs = { viewer, net, S, get R() { return R; } };   // デバッグ用
-    viewer.setCarm(0, 0, ISO, 1.55);
+    viewer.setCarm(0, 0, ISO, 1.55, 0);
     await viewer.loadModels((a, b) => { loaded[1] = a; total[1] = b; prog(); });
     viewer.attachLabels($('#labels'));
     applyDisplay();
@@ -350,8 +350,7 @@ function setModality(m) {
   buildWinPresets();
   setDisplay(S.display);
   updateCatheter();
-  if (m === 'ANGIO') viewer.setCarm(0, 0, tipPoint(), 0.75);
-  else viewer.setCarm(0, 0, ISO, 1.55);
+  resetView();
   simT = 0; R = null; compute();
 }
 function setDisplay(d) {
@@ -362,6 +361,18 @@ function setDisplay(d) {
   });
   $$('.when').forEach(el => { el.hidden = el.dataset.dispOnly !== d; });
   applyDisplay();
+}
+function resetView() {
+  if (S.modality === 'ANGIO') viewer.setCarm(0, 0, tipPoint(), 0.75);
+  else viewer.setCarm(0, 0, ISO, 1.55);
+}
+function focusInterest() {
+  if (S.selected) { const sg = net.segs.get(S.selected); const p = sg.pieces && pointOn(sg, S.selS); viewer.focus(p, 0.35); }
+  else if (S.modality === 'ANGIO') viewer.focus(tipPoint(), 0.35);
+}
+function pointOn(sg, sq) {
+  let i = 0; while (i < sg.s.length - 2 && sg.s[i + 1] < sq) i++;
+  return new THREE.Vector3(sg.xyz[3 * i], sg.xyz[3 * i + 1], sg.xyz[3 * i + 2]);
 }
 function setSpeed(v) { speed = v; $('#speed').value = String(v); }
 function buildWinPresets() {
@@ -402,7 +413,7 @@ function onField(k, v) {
   else if (kind === 'disp') applyDisplay();
   else if (kind === 'cath') { updateCatheter(); compute(); }
   else if (kind === 'cathView') updateCatheter();
-  else if (kind === 'view') { viewer.setCarm(S.lao, S.cra); updateCarmHud(); }
+  else if (kind === 'view') { viewer.setCarm(S.lao, S.cra, null, null, 0); updateCarmHud(); }
 }
 function buildUI() {
   for (const box of $$('[data-fields]')) for (const k of box.dataset.fields.split(',')) {
@@ -487,13 +498,34 @@ function buildUI() {
   $('#speed').addEventListener('change', e => { speed = +e.target.value; });
   $('#loop').addEventListener('change', e => { loopOn = e.target.checked; });
   window.addEventListener('keydown', e => {
-    if (e.code === 'Space' && !/INPUT|SELECT|TEXTAREA|BUTTON/.test(document.activeElement.tagName)) { e.preventDefault(); setPlaying(!playing); }
+    if (/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName) || e.ctrlKey || e.metaKey || e.altKey) return;
+    const k = e.key;
+    if (e.code === 'Space' && document.activeElement.tagName !== 'BUTTON') { e.preventDefault(); setPlaying(!playing); return; }
+    // 視点: 矢印 = 回す、Shift+矢印 = 平行移動、＋− = 拡大縮小、R = 元に戻す、F = カテ先・選んだ血管へ
+    const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
+    if (arrows[k]) { e.preventDefault(); const [x, y] = arrows[k]; if (e.shiftKey) viewer.panBy(-x * 0.1, -y * 0.1); else viewer.rotateBy(x * 15, y * 15); return; }
+    if (k === '+' || k === '=' || k === ';') { viewer.zoomBy(0.8); return; }
+    if (k === '-' || k === '_') { viewer.zoomBy(1.25); return; }
+    if (k === 'r' || k === 'R' || k === 'Home') { resetView(); return; }
+    if (k === 'f' || k === 'F') { focusInterest(); return; }
   });
+  // 視点の操作パネル
+  viewer.attachNav($('#cube'), $('#pivot'));
+  const navAct = { up: () => viewer.rotateBy(0, 15), down: () => viewer.rotateBy(0, -15), left: () => viewer.rotateBy(-15, 0), right: () => viewer.rotateBy(15, 0),
+    reset: resetView, zin: () => viewer.zoomBy(0.75), zout: () => viewer.zoomBy(1.33) };
+  $$('[data-nav]').forEach(b => b.addEventListener('click', () => navAct[b.dataset.nav]()));
+  const FACE = { front: [0, 0], back: [180, 0], left: [90, 0], right: [-90, 0], top: [0, 88], bottom: [0, -88] };
+  $$('#cube .f, .faces [data-face]').forEach(f => f.addEventListener('click', () => { const [a, c] = FACE[f.dataset.face]; viewer.setCarm(a, c); }));
+  $('#nav-mode').onclick = () => { const on = viewer.navMode !== 'pan'; viewer.setNavMode(on ? 'pan' : 'rotate'); $('#nav-mode').classList.toggle('on', on); };
+  const help = on => { $('#helpbox').hidden = !on; try { localStorage.setItem('cs_help_seen', '1'); } catch (_) {} };
+  $('#nav-help').onclick = () => help($('#helpbox').hidden);
+  $('#help-close').onclick = () => help(false);
+  try { if (!localStorage.getItem('cs_help_seen')) $('#helpbox').hidden = false; } catch (_) {}
   // 3D 画面: ホバーで名前を表示、クリックで選ぶ／カテ先を移動、先端をドラッグで移動
   const cv = $('#view'), tip = $('#hover-tip'), stage = $('#stage');
   const arteryOK = s => net.pickableArtery(s);
   const tipMode = () => S.modality === 'ANGIO' && S.clickMode === 'tip';
-  let down = null, drag = false, hoverReq = null;
+  let down = null, drag = false, hoverReq = null, lastTap = null;
   const nearTip = e => {
     if (S.modality !== 'ANGIO' || !viewer.tipPoint) return false;
     const p = viewer.screenOf(viewer.tipPoint); return !p.behind && Math.hypot(p.x - e.clientX, p.y - e.clientY) < 22;
@@ -547,11 +579,22 @@ function buildUI() {
     return true;
   };
   cv.addEventListener('pointercancel', endDrag);
+  const centerAt = (x, y) => {
+    const p = viewer.pickPoint(x, y);
+    if (p) viewer.focus(p, Math.min(viewer.camera.position.distanceTo(viewer.controls.target), 0.6));
+  };
+  cv.addEventListener('dblclick', e => { e.preventDefault(); centerAt(e.clientX, e.clientY); });
   cv.addEventListener('pointerup', e => {
     if (endDrag(e)) { down = null; return; }
     if (!down || down[3] !== 0) return;
     const moved = Math.hypot(e.clientX - down[0], e.clientY - down[1]), dt = performance.now() - down[2]; down = null;
     if (moved > 6 || dt > 600) return;
+    // ダブルタップ（指・ペン）: その場所を回す中心にして近づく。マウスは dblclick で
+    const now = performance.now();
+    if (e.pointerType !== 'mouse' && lastTap && now - lastTap.t < 450 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 30) {
+      lastTap = null; centerAt(e.clientX, e.clientY); return;
+    }
+    lastTap = { t: now, x: e.clientX, y: e.clientY };
     const touch = e.pointerType === 'touch' ? 26 : 16;
     if (tipMode()) {
       const p = viewer.pick(e.clientX, e.clientY, arteryOK, touch);
